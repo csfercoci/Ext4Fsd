@@ -181,20 +181,36 @@ Ext2PrepareToUnload (IN PEXT2_IRP_CONTEXT IrpContext)
             PEXT2_VCB               Vcb;
             PLIST_ENTRY             ListEntry;
 
-            ListEntry = Ext2Global->VcbList.Flink;
+            /*
+             * Destroy ALL mounted volumes, not just those with
+             * VCB_DISMOUNT_PENDING.  For service stop (net stop / sc stop),
+             * the user expects the driver to unload even if volumes are
+             * still mounted — we flush and tear them down forcefully.
+             *
+             * We do NOT hold Vcb->MainResource across the flush calls:
+             * Ext2FlushFiles acquires Fcb->MainResource internally, and
+             * a thread holding Fcb->MainResource while waiting for
+             * Vcb->MainResource would deadlock ABBA.  We hold
+             * Ext2Global->Resource to prevent new VCB creation while
+             * we iterate.
+             *
+             * We snapshot the head of the list before each iteration
+             * because Ext2RemoveVcb removes the VCB from the list.
+             */
+            while (!IsListEmpty(&(Ext2Global->VcbList))) {
 
-            while (ListEntry != &(Ext2Global->VcbList)) {
-
+                ListEntry = Ext2Global->VcbList.Flink;
                 Vcb = CONTAINING_RECORD(ListEntry, EXT2_VCB, Next);
-                ListEntry = ListEntry->Flink;
 
-                if (Vcb && (!Vcb->ReferenceCount) &&
-                        IsFlagOn(Vcb->Flags, VCB_DISMOUNT_PENDING)) {
-                    Ext2RemoveVcb(Vcb);
-                    Ext2ClearVpbFlag(Vcb->Vpb, VPB_MOUNTED);
+                /* Flush all pending file data and journal commits */
+                Ext2FlushFiles(NULL, Vcb, FALSE);
+                Ext2FlushVolume(NULL, Vcb, FALSE);
+                CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
 
-                    Ext2DestroyVcb(Vcb);
-                }
+                Ext2RemoveVcb(Vcb);
+                Ext2ClearVpbFlag(Vcb->Vpb, VPB_MOUNTED);
+
+                Ext2DestroyVcb(Vcb);
             }
         }
 

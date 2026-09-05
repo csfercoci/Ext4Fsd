@@ -52,7 +52,7 @@
 
 // To support driver dynamics unload
 
-#define EXT2_UNLOAD                     FALSE
+#define EXT2_UNLOAD                     TRUE
 
 // To support inode size expansion (fallocate)
 
@@ -805,7 +805,7 @@ typedef struct _EXT2_VCB {
      * the same pending handle → single commit for N files. */
     KTIMER                      BatchTimer;
     KDPC                        BatchDpc;
-    BOOLEAN                     BatchTimerArmed;
+    LONG                        BatchTimerArmed;    /* InterlockedExchange */
 
     /* Monotonically increasing sequence number bumped (InterlockedIncrement)
      * after each successful journal commit by whichever thread did it

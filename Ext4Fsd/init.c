@@ -73,6 +73,45 @@ DriverUnload (IN PDRIVER_OBJECT DriverObject)
     Ext2StopReaper(&Ext2Global->FcbReaper);
 
     /*
+     *  If volumes are still mounted (Ext2PrepareToUnload was not called,
+     *  or service stop was issued without user-initiated dismount),
+     *  destroy them now so the driver can actually unload.  We flush
+     *  pending data/journal and tear down each VCB forcefully.
+     */
+    if (!IsListEmpty(&Ext2Global->VcbList)) {
+        PEXT2_VCB Vcb;
+        PLIST_ENTRY ListEntry;
+
+        DEBUG(DL_WRN, ( "Ext2Fsd: Unloading with mounted volumes - force destroying.\n"));
+
+        ExAcquireResourceExclusiveLite(&Ext2Global->Resource, TRUE);
+
+        while (!IsListEmpty(&Ext2Global->VcbList)) {
+            ListEntry = Ext2Global->VcbList.Flink;
+            Vcb = CONTAINING_RECORD(ListEntry, EXT2_VCB, Next);
+
+            /*
+             * Do NOT hold Vcb->MainResource across Ext2FlushFiles/
+             * Ext2FlushVolume: those paths acquire Fcb->MainResource
+             * internally, and a thread holding Fcb->MainResource while
+             * waiting for Vcb->MainResource would deadlock ABBA.
+             * We flush without MainResource (the flush paths are safe
+             * with concurrent I/O as long as we hold Ext2Global->Resource
+             * to prevent new VCB creation).
+             */
+            Ext2FlushFiles(NULL, Vcb, FALSE);
+            Ext2FlushVolume(NULL, Vcb, FALSE);
+            CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
+
+            Ext2RemoveVcb(Vcb);
+            Ext2ClearVpbFlag(Vcb->Vpb, VPB_MOUNTED);
+            Ext2DestroyVcb(Vcb);
+        }
+
+        ExReleaseResourceLite(&Ext2Global->Resource);
+    }
+
+    /*
      *  removing memory allocations and  objects
      */
 
