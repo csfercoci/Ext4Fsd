@@ -1005,16 +1005,22 @@ map_bh(struct buffer_head *bh, struct super_block *sb, sector_t block)
 }
 
 /*
- * Calling wait_on_buffer() for a zero-ref buffer is illegal, so we call into
- * __wait_on_buffer() just to trip a debug check.  Because debug code in inline
- * functions is bloaty.
+ * wait_on_buffer() in this port does NOT mirror Linux semantics.  In Linux,
+ * submit_bh() starts real block I/O and sets BH_Lock; __wait_on_buffer()
+ * just waits for that lock to clear.  Here submit_bh_pin() only does
+ * CcSetDirtyPinnedData (no I/O, no BH_Lock set), so the Linux "locked ||
+ * b_count==0" gate would skip __wait_on_buffer() entirely -- and journal
+ * commit blocks, home blocks, and journal-sb tail updates would never reach
+ * disk.  Unconditional __wait_on_buffer() performs the synchronous
+ * CcFlushCache() the journal ordering requires (see linux.c __wait_on_buffer
+ * comment).  might_sleep() stays so callers at >PASSIVE_LEVEL still trip the
+ * IRQL check.
  */
 
 static inline void wait_on_buffer(struct buffer_head *bh)
 {
     might_sleep();
-    if (buffer_locked(bh) || atomic_read(&bh->b_count) == 0)
-        __wait_on_buffer(bh);
+    __wait_on_buffer(bh);
 }
 
 static inline void lock_buffer(struct buffer_head *bh)

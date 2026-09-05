@@ -3032,6 +3032,20 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                     __leave;
                 }
                 Ext2ProcessOrphanList(IrpContext, Vcb);
+                /*
+                 * Set EXT4_FEATURE_INCOMPAT_RECOVER before starting the
+                 * journal so a crash/BSOD during this mount session leaves
+                 * the flag on-disk, forcing recovery on next mount.
+                 * Ext2RecoverJournal cleared it (recover.c:153-158);
+                 * we re-set it here; it will be cleared on clean unmount
+                 * (Ext2TearDownStream / destroy path in memory.c).
+                 * Matches Linux ext4_load_journal() behaviour.
+                 */
+                if (!ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
+                    SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                                EXT4_FEATURE_INCOMPAT_RECOVER);
+                    Ext2SaveSuper(IrpContext, Vcb);
+                }
                 Ext2StartKjournald(Vcb);
             }
         }
@@ -3202,6 +3216,34 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
 
         /* Commit any deferred pending journal before tearing down. */
         Ext2JournalFlushPending(Vcb);
+
+        /*
+         * Clean unmount: clear NEEDS_RECOVERY so next mount skips
+         * replay.  Matches Linux ext4_put_super().  Leave the flag
+         * set if the journal was aborted — next mount must replay
+         * (or at least refuse a dirty-RO mount).
+         */
+        if (!is_journal_aborted(journal) &&
+            ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
+            LARGE_INTEGER SbOffset;
+            SbOffset.QuadPart = SUPER_BLOCK_OFFSET; /* 0x400 */
+            ClearLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                          EXT4_FEATURE_INCOMPAT_RECOVER);
+            Ext2SaveSuper(NULL, Vcb);
+            /*
+             * Flush the fs superblock to disk immediately so the cleared
+             * NEEDS_RECOVERY flag is durable before we mark the journal
+             * empty (jbd2_journal_destroy below writes journal sb).
+             * Without this explicit flush, the lazy writer or a post-unmount
+             * CcFlushCache in Ext2TearDownStream might reorder the fs-sb
+             * write after the journal-sb write, leaving NEEDS_RECOVERY
+             * stale on disk.
+             */
+            CcFlushCache(&Vcb->SectionObject,
+                         &SbOffset,
+                         sizeof(EXT2_SUPER_BLOCK),
+                         NULL);
+        }
 
         Vcb->sbi.s_journal = NULL;
         Vcb->sbi.s_journal_mcb = NULL;

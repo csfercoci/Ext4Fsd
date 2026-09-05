@@ -410,6 +410,7 @@ Ext2OrphanDel(
         Ext2SaveSuper(IrpContext, Vcb);
         Inode->i_dtime = 0;
         Inode->i_orphan = 0;
+        Ext2SaveInode(IrpContext, Vcb, Inode);
         DEBUG(DL_INF, ("Ext2OrphanDel: ino=%xh (head)\n", ino));
         return STATUS_SUCCESS;
     }
@@ -425,6 +426,7 @@ Ext2OrphanDel(
             Ext2SaveInode(IrpContext, Vcb, &prev);
             Inode->i_dtime = 0;
             Inode->i_orphan = 0;
+            Ext2SaveInode(IrpContext, Vcb, Inode);
             DEBUG(DL_INF, ("Ext2OrphanDel: ino=%xh (after %xh)\n",
                            ino, prev.i_ino));
             return STATUS_SUCCESS;
@@ -467,8 +469,20 @@ Ext2ProcessOrphanList(
     if (!EXT4_SB(&Vcb->sb)->s_journal)
         return STATUS_SUCCESS;
 
-    while ((ino = le32_to_cpu(Vcb->SuperBlock->s_last_orphan)) != 0
-            && processed < 0x10000) {
+    /*
+     * No hard cap: Linux ext4_orphan_cleanup processes the entire chain.
+     * The 0x10000 guard is only a safety net against on-disk corruption
+     * (cyclic chain) — log a warning and leave s_last_orphan intact so
+     * the next mount can retry from where we stopped.
+     */
+    while ((ino = le32_to_cpu(Vcb->SuperBlock->s_last_orphan)) != 0) {
+
+        if (processed >= 0x10000) {
+            DEBUG(DL_WRN, ("Ext2ProcessOrphanList: orphan chain longer than 0x10000, "
+                           "leaving s_last_orphan=%xh for next mount\n", ino));
+            Status = STATUS_UNSUCCESSFUL;
+            break;
+        }
 
         PEXT2_MCB   Mcb = NULL;
         ULONG       next;
@@ -486,9 +500,14 @@ Ext2ProcessOrphanList(
         if (!Ext2LoadInode(Vcb, &Mcb->Inode)) {
             DEBUG(DL_ERR, ("Ext2ProcessOrphanList: load %xh failed\n", ino));
             Ext2FreeMcb(Vcb, Mcb);
-            /* break chain to avoid loop */
-            Vcb->SuperBlock->s_last_orphan = 0;
-            Ext2SaveSuper(IrpContext, Vcb);
+            /*
+             * Leave the orphan chain intact (s_last_orphan unchanged)
+             * so the next mount can retry.  Setting s_last_orphan=0
+             * here would permanently lose every orphan after this one.
+             * The inode is still on-disk as part of the chain; its
+             * i_dtime points to the next orphan.
+             */
+            Status = STATUS_NO_SUCH_FILE;
             break;
         }
 

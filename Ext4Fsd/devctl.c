@@ -492,6 +492,12 @@ Ext2ProcessVolumeProperty(
                             SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
                         } else {
                             ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
+                            /* Journal is loaded; start kjournald if it was
+                             * not started (initial mount went RO).  Without
+                             * this, ext4_journal_stop defers handles into
+                             * the FIFO but nothing ever commits them. */
+                            if (Vcb->sbi.s_journal && !Vcb->KjournaldThread)
+                                Ext2StartKjournald(Vcb);
                         }
                     } else {
                         ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
@@ -510,6 +516,10 @@ Ext2ProcessVolumeProperty(
                         SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
                     } else {
                         ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
+                        /* Start kjournald if not already running (see
+                         * ext4 comment above). */
+                        if (Vcb->sbi.s_journal && !Vcb->KjournaldThread)
+                            Ext2StartKjournald(Vcb);
                     }
                 } else {
                     ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);

@@ -360,7 +360,25 @@ Ext2FlushVcb(IN PEXT2_VCB Vcb)
 
     ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->MainResource));
 
-    /* kjournald handles deferred journal commit; no need to flush here. */
+    /*
+     * Force commit all pending journal handles BEFORE the bh walk below.
+     * Without this, buffers that are dirty in the pending FIFO would be
+     * written to their home locations via ll_rw_block(WRITE) -> Cc-dirty
+     * -> lazy writer, potentially BEFORE the journal commit record is
+     * durable -- a crash in that window leaves a partial transaction on
+     * disk (some home blocks new, some old, commit record missing or
+     * not replayable).
+     *
+     * Ext2JournalForceCommit drains the pending FIFO: it signals kjournald
+     * to run journal_commit_sync on all deferred handles, which writes
+     * descriptor+data+commit+home blocks in the correct order and clears
+     * the dirty flags.  After it returns, the bh walk below only sees
+     * clean buffers (or buffers dirtied by new activity after the commit,
+     * which are safe to write home directly).
+     */
+    if (sbi->s_journal && !IsVcbReadOnly(Vcb)) {
+        Ext2JournalForceCommit(Vcb);
+    }
 
     __try {
 

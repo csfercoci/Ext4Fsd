@@ -541,14 +541,6 @@ static int journal_commit_sync(struct ext4_handle *eh)
         goto out_release;
     }
 
-    /* Make committed transaction discoverable before commit/home writes. */
-    err = jbd2_journal_update_sb_log_tail(journal,
-                                          journal->j_transaction_sequence,
-                                          transaction_start,
-                                          0);
-    if (err)
-        goto out_release;
-
     /* --- Phase 3: Write commit block --- */
 
     {
@@ -615,6 +607,16 @@ static int journal_commit_sync(struct ext4_handle *eh)
     journal->j_head = head;
     journal->j_free -= nblocks;
     journal->j_transaction_sequence++;
+
+    /* Update SB log tail AFTER the commit block is durable (not before,
+     * as previously done — a crash between SB update and commit write
+     * would leave recovery scanning past the valid range). */
+    err = jbd2_journal_update_sb_log_tail(journal,
+                                          journal->j_transaction_sequence - 1,
+                                          transaction_start,
+                                          0);
+    if (err)
+        goto out_release;
 
     /* --- Phase 6: Write originals to home locations --- */
 
@@ -828,9 +830,23 @@ int __ext4_journal_stop(const char *where, unsigned int line, void *icb, handle_
             /* References handled above; don't double-release on free. */
             eh->nbuffers = 0;
 
-            /* Merge revokes */
+            /*
+             * Merge revokes: skip blocks that were just re-dirtied in
+             * this same merge (cancel-revoke for the cross-handle case:
+             * free in an earlier handle, then re-allocate and dirty in
+             * a later handle, all merged into the same transaction).
+             * Without this, the revoke record shadows the new content
+             * at recovery and the new write is silently dropped.
+             */
             for (i = 0; i < eh->nrevoked; i++) {
-                if (!ext4_handle_has_revoke(tail, eh->revoked[i])) {
+                int skip = 0;
+                for (j = 0; j < tail->nbuffers; j++) {
+                    if (tail->buffers[j]->b_blocknr == eh->revoked[i]) {
+                        skip = 1;
+                        break;
+                    }
+                }
+                if (!skip && !ext4_handle_has_revoke(tail, eh->revoked[i])) {
                     tail->revoked[tail->nrevoked++] = eh->revoked[i];
                 }
             }
@@ -855,10 +871,9 @@ int __ext4_journal_stop(const char *where, unsigned int line, void *icb, handle_
         if (Vcb->KjournaldThread) {
             if (wakeNow) {
                 KeSetEvent(&Vcb->KjournaldWake, 0, FALSE);
-            } else if (!Vcb->BatchTimerArmed) {
+            } else if (InterlockedCompareExchange(&Vcb->BatchTimerArmed, 1, 0) == 0) {
                 batchDue.QuadPart = (LONGLONG)-10 * 1000 * EXT2_BATCH_DELAY_MS;
                 KeSetTimer(&Vcb->BatchTimer, batchDue, &Vcb->BatchDpc);
-                Vcb->BatchTimerArmed = TRUE;
             }
         }
         return 0;
@@ -924,9 +939,61 @@ int __ext4_handle_dirty_metadata(const char *where, unsigned int line,
         }
     }
 
+    /*
+     * Cancel-revoke: if this block was previously freed (and thus revoked)
+     * in the same transaction, remove it from the revoke list.  Without
+     * this, a "free block then re-allocate as metadata" sequence within
+     * one transaction would cause recovery to skip replaying the new
+     * content (the revoke record shadows the new write), leaving the old
+     * block content on disk while the rest of the transaction is replayed
+     * -- a partial transaction -> corruption.
+     *
+     * Linux equivalent: jbd2_journal_forget() / journal_cancel_revoke()
+     * when a buffer is re-attached to the running transaction.
+     */
+    for (i = 0; i < eh->nrevoked; i++) {
+        if (eh->revoked[i] == (__u64)bh->b_blocknr) {
+            /* Compact: move the last revoke entry into this slot. */
+            eh->nrevoked--;
+            eh->revoked[i] = eh->revoked[eh->nrevoked];
+            break;
+        }
+    }
+
     if (eh->nbuffers >= MAX_HANDLE_BUFFERS) {
-        printk(KERN_ERR "Ext4Fsd: handle buffer overflow at %s:%d\n", where, line);
-        return -ENOSPC;
+        /*
+         * Handle is full.  Instead of failing (-ENOSPC, which is fatal
+         * and aborts the journal), commit the current handle synchronously
+         * and continue with a fresh buffer list.  This is the port's
+         * equivalent of Linux jbd2_journal_extend() / restart().
+         *
+         * journal_commit_sync takes j_checkpoint_mutex internally (line
+         * 275) and releases it at the end.  The handle's buffers are
+         * pinned (get_bh above), so they survive the commit.  After
+         * journal_commit_sync returns, we release the buffers and clear
+         * the list for reuse.
+         */
+        struct ext4_handle *eh_full = eh;
+        int cerr;
+
+        cerr = journal_commit_sync(eh_full);
+
+        if (cerr) {
+            printk(KERN_ERR "Ext4Fsd: handle commit on overflow failed: %d\n", cerr);
+            return cerr;
+        }
+
+        /*
+         * Commit succeeded.  Release the pinned buffer references and
+         * clear the handle's buffer list so the caller can continue
+         * dirtying more metadata in the same handle.
+         */
+        for (i = 0; i < eh_full->nbuffers; i++) {
+            if (eh_full->buffers[i])
+                put_bh(eh_full->buffers[i]);
+        }
+        eh_full->nbuffers = 0;
+        eh_full->nrevoked = 0;
     }
 
     /* Pin the buffer: deferred/pending handles outlive the caller's own
@@ -950,6 +1017,7 @@ int __ext4_handle_dirty_super(const char *where, unsigned int line,
 int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
 {
     struct ext4_handle *eh;
+    int i;
 
     if (!ext4_handle_valid(handle))
         return 0;
@@ -961,8 +1029,25 @@ int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
     }
 
     if (eh->nrevoked >= MAX_HANDLE_REVOKES) {
-        printk(KERN_ERR "Ext4Fsd: handle revoke overflow\n");
-        return -ENOSPC;
+        /*
+         * Revoke list is full.  Commit the current handle synchronously
+         * and continue with a fresh revoke list (same as buffer overflow).
+         */
+        struct ext4_handle *eh_full = eh;
+        int cerr;
+
+        cerr = journal_commit_sync(eh_full);
+        if (cerr) {
+            printk(KERN_ERR "Ext4Fsd: handle commit on revoke overflow failed: %d\n", cerr);
+            return cerr;
+        }
+
+        for (i = 0; i < eh_full->nbuffers; i++) {
+            if (eh_full->buffers[i])
+                put_bh(eh_full->buffers[i]);
+        }
+        eh_full->nbuffers = 0;
+        eh_full->nrevoked = 0;
     }
 
     eh->revoked[eh->nrevoked++] = (__u64)blocknr;
@@ -1382,7 +1467,7 @@ Ext2BatchDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID Syst
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    Vcb->BatchTimerArmed = FALSE;
+    InterlockedExchange(&Vcb->BatchTimerArmed, 0);
     KeSetEvent(&Vcb->KjournaldWake, 0, FALSE);
 }
 
@@ -1458,10 +1543,9 @@ Ext2KjournaldThread(PVOID Context)
                     continue;
                 }
 
-                if (!Vcb->BatchTimerArmed) {
+                if (InterlockedCompareExchange(&Vcb->BatchTimerArmed, 1, 0) == 0) {
                     batchDue.QuadPart = (LONGLONG)-10 * 1000 * EXT2_BATCH_DELAY_MS;
                     KeSetTimer(&Vcb->BatchTimer, batchDue, &Vcb->BatchDpc);
-                    Vcb->BatchTimerArmed = TRUE;
                 }
                 break;
             }
