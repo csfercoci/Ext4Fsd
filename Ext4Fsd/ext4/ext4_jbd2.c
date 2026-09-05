@@ -171,6 +171,19 @@ journal_commit_block_csum_set(journal_t *journal, struct buffer_head *bh)
  *
  * After commit block is on disk, the data is crash-safe.
  */
+/* Commit scratch arrays total ~6.5KB — far too much for the kernel
+ * stack (12-24KB) when reached through deep write/extent call chains.
+ * Pool-allocate them instead; the commit path already tolerates
+ * allocation failure (-ENOMEM requeues the handle). */
+struct journal_commit_ctx {
+    unsigned long long         desc_phys[MAX_DESC_BLOCKS];
+    unsigned long long         data_phys[MAX_HANDLE_BUFFERS];
+    unsigned long long         revoke_phys[8];
+    /* descs + data + revokes + commit */
+    struct buffer_head         *wbufs[MAX_DESC_BLOCKS + MAX_HANDLE_BUFFERS + 16];
+    struct buffer_head         *home_bufs[MAX_HANDLE_BUFFERS];
+};
+
 static int journal_commit_sync(struct ext4_handle *eh)
 {
     journal_t                 *journal = eh->journal;
@@ -181,13 +194,9 @@ static int journal_commit_sync(struct ext4_handle *eh)
     BOOLEAN                    commit_durable = FALSE;
     BOOLEAN                    reclaimed = FALSE;
     int                        i, err = 0;
-    unsigned long long         desc_phys[MAX_DESC_BLOCKS];
+    struct journal_commit_ctx *c;
     unsigned long long         commit_phys;
-    unsigned long long         data_phys[MAX_HANDLE_BUFFERS];
-    unsigned long long         revoke_phys[8];
     struct buffer_head         *jbh;
-    /* descs + data + revokes + commit */
-    struct buffer_head         *wbufs[MAX_DESC_BLOCKS + MAX_HANDLE_BUFFERS + 16];
     int                        nwbufs = 0;
     int                        nblocks;
     int                        ndesc = 0;
@@ -196,7 +205,6 @@ static int journal_commit_sync(struct ext4_handle *eh)
     int                        revoke_per_block;
     size_t                     tag_bytes;
     int                        tags_per_desc;
-    struct buffer_head         *home_bufs[MAX_HANDLE_BUFFERS];
     int                        nhome = 0;
     int                        buf_idx;
 
@@ -205,6 +213,12 @@ static int journal_commit_sync(struct ext4_handle *eh)
 
     if (is_journal_aborted(journal))
         return -EIO;
+
+#define desc_phys    (c->desc_phys)
+#define data_phys    (c->data_phys)
+#define revoke_phys  (c->revoke_phys)
+#define wbufs        (c->wbufs)
+#define home_bufs    (c->home_bufs)
 
     tag_bytes = journal_tag_bytes(journal);
     if (tag_bytes == 0 || blocksize <= (int)sizeof(journal_header_t))
@@ -252,6 +266,12 @@ static int journal_commit_sync(struct ext4_handle *eh)
         }
     }
 
+    /* Allocate the commit scratch after all early validation returns so
+     * every exit past this point goes through out_release's kfree. */
+    c = kmalloc(sizeof(*c), GFP_NOFS);
+    if (!c)
+        return -ENOMEM;
+
     mutex_lock(&journal->j_checkpoint_mutex);
 
     head = journal->j_head;
@@ -261,6 +281,7 @@ static int journal_commit_sync(struct ext4_handle *eh)
     nblocks = ndesc + eh->nbuffers + nrev_blocks + 1; /* descs + data + revoke + commit */
     if (nblocks > (int)(journal->j_free)) {
         mutex_unlock(&journal->j_checkpoint_mutex);
+        kfree(c);
         return -ENOSPC;
     }
 
@@ -550,7 +571,10 @@ static int journal_commit_sync(struct ext4_handle *eh)
         RtlZeroMemory(commit->h_chksum, sizeof(commit->h_chksum));
 
         KeQuerySystemTimePrecise(&li);
-        commit->h_commit_sec = cpu_to_be64((__u64)(li.QuadPart / 10000000));
+        /* JBD2 commit timestamps are Unix epoch (1970); KeQuerySystemTime
+         * returns 1601-epoch — subtract the 11644473600s offset. */
+        commit->h_commit_sec = cpu_to_be64(
+            (__u64)(li.QuadPart / 10000000) - 11644473600ULL);
         commit->h_commit_nsec = cpu_to_be32((__u32)((li.QuadPart % 10000000) * 100));
 
         journal_commit_block_csum_set(journal, jbh);
@@ -643,10 +667,17 @@ out_release:
         if (err && commit_durable && !reclaimed)
             abort_err = err;
         mutex_unlock(&journal->j_checkpoint_mutex);
+        kfree(c);
         if (abort_err)
             jbd2_journal_abort(journal, abort_err);
         return err;
     }
+
+#undef desc_phys
+#undef data_phys
+#undef revoke_phys
+#undef wbufs
+#undef home_bufs
 }
 
 /*

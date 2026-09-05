@@ -453,8 +453,13 @@ Ext2RefreshGroup(
 }
 
 #define EXT2_INODE_CACHE_MAGIC       'CI2E'
-#define EXT2_INODE_CACHE_SIZE        1024
-#define EXT2_INODE_CACHE_HASH_SIZE   1024
+/* 16384 entries ~ a few MB of NonPagedPool: directory enumeration
+ * (Explorer folder size / search) touches every inode once; a larger
+ * cache keeps the working set resident so repeat enumerations and
+ * metadata queries are served without disk I/O.  Hash table 4x the
+ * entry count keeps chains short under load. */
+#define EXT2_INODE_CACHE_SIZE        16384
+#define EXT2_INODE_CACHE_HASH_SIZE   65536
 
 static ULONG
 Ext2InodeCacheHash(ULONG InodeNo)

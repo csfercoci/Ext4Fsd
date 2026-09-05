@@ -47,6 +47,8 @@
   1. After descriptor+data+revoke writes (before commit block) — PREFLUSH equivalent
   2. After commit block (before home writes) — FUA equivalent
   3. After home writes (before on-disk log tail advance / reclaim)
+- Commit scratch arrays (desc/data/revoke phys maps, wbufs, home_bufs ~6.5KB) are pool-allocated (`struct journal_commit_ctx`, `GFP_NOFS`) — never on the kernel stack. Allocation failure returns `-ENOMEM`, which requeues the handle like any transient getblk failure.
+- Commit-block timestamps are Unix-epoch (`KeQuerySystemTime` 1601-epoch minus 11644473600s), matching what Linux jbd2 writes and recovery expects.
 - `__wait_on_buffer` flushes the buffer's volume-stream range via `CcFlushCache` and surfaces failure through `Write_EIO`.
 - `submit_bh` consumes one bh reference; every journal-block submit takes an extra `get_bh` so `journal_wait_for_writes` can `brelse` without underflow.
 - Journal commit result: `Vcb->JournalCommitError` (0 or negative errno); sequence still bumps on failure so ForceCommit waiters wake.
