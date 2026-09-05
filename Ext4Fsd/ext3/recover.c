@@ -214,7 +214,10 @@ Ext2JournalStart(
 
     handle = ext4_journal_start_sb(IrpContext, &Vcb->sb, 0, (int)Blocks);
     if (IS_ERR(handle)) {
-        DEBUG(DL_ERR, ("Ext2JournalStart: failed rc=%d\n", (int)PTR_ERR(handle)));
+        int err = (int)PTR_ERR(handle);
+        DEBUG(DL_ERR, ("Ext2JournalStart: failed rc=%d\n", err));
+        if (err == -EIO)
+            return STATUS_UNEXPECTED_IO_ERROR;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -246,6 +249,10 @@ Ext2JournalStop(
         return STATUS_UNEXPECTED_IO_ERROR;
     if (err == -ENOSPC)
         return STATUS_DISK_FULL;
+    if (err == -EINVAL)
+        return STATUS_INVALID_PARAMETER;
+    if (err == -ENOMEM)
+        return STATUS_INSUFFICIENT_RESOURCES;
     if (err)
         return STATUS_UNSUCCESSFUL;
     return STATUS_SUCCESS;
@@ -344,7 +351,17 @@ Ext2OrphanAdd(
     if (!EXT4_SB(&Vcb->sb)->s_journal)
         return STATUS_SUCCESS;
 
-    /* idempotent: if already on chain (NEXT_ORPHAN nonzero or head==self), skip */
+    /*
+     * Idempotent: the in-memory membership bit (set on Add, cleared on
+     * Del / replay splice) makes a mid-chain double-add impossible — the
+     * on-disk head==self check alone cannot catch tail re-adds (tail
+     * nodes have NEXT_ORPHAN == 0) and a duplicate link would cycle the
+     * chain.  Head==self also covers the fresh-mount case where memory
+     * state was lost but the on-disk head still points at us.
+     */
+    if (Inode->i_orphan)
+        return STATUS_SUCCESS;
+
     OldHead = le32_to_cpu(Vcb->SuperBlock->s_last_orphan);
     if (OldHead == Inode->i_ino)
         return STATUS_SUCCESS;
@@ -354,6 +371,7 @@ Ext2OrphanAdd(
      * deletion time yet — that happens after OrphanDel.
      */
     Inode->i_dtime = OldHead;
+    Inode->i_orphan = 1;
     Vcb->SuperBlock->s_last_orphan = cpu_to_le32(Inode->i_ino);
 
     Ext2SaveInode(IrpContext, Vcb, Inode);
@@ -391,6 +409,7 @@ Ext2OrphanDel(
         Vcb->SuperBlock->s_last_orphan = cpu_to_le32(Inode->i_dtime);
         Ext2SaveSuper(IrpContext, Vcb);
         Inode->i_dtime = 0;
+        Inode->i_orphan = 0;
         DEBUG(DL_INF, ("Ext2OrphanDel: ino=%xh (head)\n", ino));
         return STATUS_SUCCESS;
     }
@@ -405,6 +424,7 @@ Ext2OrphanDel(
             prev.i_dtime = Inode->i_dtime;
             Ext2SaveInode(IrpContext, Vcb, &prev);
             Inode->i_dtime = 0;
+            Inode->i_orphan = 0;
             DEBUG(DL_INF, ("Ext2OrphanDel: ino=%xh (after %xh)\n",
                            ino, prev.i_ino));
             return STATUS_SUCCESS;
@@ -414,6 +434,7 @@ Ext2OrphanDel(
 
     /* not on list — paranoia: just clear our pointer */
     Inode->i_dtime = 0;
+    Inode->i_orphan = 0;
     DEBUG(DL_WRN, ("Ext2OrphanDel: ino=%xh not on chain\n", ino));
     return STATUS_SUCCESS;
 }
@@ -472,6 +493,11 @@ Ext2ProcessOrphanList(
         }
 
         next = Mcb->Inode.i_dtime;
+
+        /* Mark on-chain for this transient inode: Ext2TruncateFile may
+         * call Ext2OrphanAdd internally (shrink case), and the membership
+         * bit makes that re-add a no-op instead of a chain cycle. */
+        Mcb->Inode.i_orphan = 1;
 
         OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 64);
 

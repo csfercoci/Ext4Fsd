@@ -652,113 +652,51 @@ int Ext2LinuxError (NTSTATUS Status)
 
 NTSTATUS Ext2WinntError(int rc)
 {
-    switch (rc) {
+    static const struct {
+        int err;
+        NTSTATUS st;
+    } map[] = {
+        { 0,              STATUS_SUCCESS },
+        { -EPERM,         STATUS_ACCESS_DENIED },
+        { -EACCES,        STATUS_ACCESS_DENIED },
+        { -ENOENT,        STATUS_OBJECT_NAME_NOT_FOUND },
+        { -EFAULT,        STATUS_ACCESS_VIOLATION },
+        { -ETOOSMALL,     STATUS_BUFFER_TOO_SMALL },
+        { -EBADMSG,       STATUS_INVALID_PARAMETER },
+        { -EBADF,         STATUS_INVALID_PARAMETER },
+        { -EINVAL,        STATUS_INVALID_PARAMETER },
+        { -EFBIG,         STATUS_INVALID_PARAMETER },
+        { -EBUSY,         STATUS_DEVICE_BUSY },
+        { -ENOSPC,        STATUS_DISK_FULL },
+        { -EOPNOTSUPP,    STATUS_NOT_SUPPORTED },
+        { -EEXIST,        STATUS_OBJECT_NAME_COLLISION },
+        { -EIO,           STATUS_UNEXPECTED_IO_ERROR },
+        { -ENOTDIR,       STATUS_NOT_A_DIRECTORY },
+        { -EISDIR,        STATUS_FILE_IS_A_DIRECTORY },
+        { -ENODEV,        STATUS_NO_SUCH_DEVICE },
+        { -ENXIO,         STATUS_INVALID_ADDRESS },
+        { -EADDRNOTAVAIL, STATUS_INVALID_ADDRESS },
+        { -ENETDOWN,      STATUS_UNEXPECTED_NETWORK_ERROR },
+        { -ENETUNREACH,   STATUS_NETWORK_UNREACHABLE },
+        { -ECONNABORTED,  STATUS_CONNECTION_ABORTED },
+        { -ECONNRESET,    STATUS_CONNECTION_RESET },
+        { -ENOMEM,        STATUS_INSUFFICIENT_RESOURCES },
+        { -ENOBUFS,       STATUS_NO_MEMORY },
+        { -ENOTCONN,      STATUS_INVALID_CONNECTION },
+        { -ESHUTDOWN,     STATUS_CONNECTION_DISCONNECTED },
+        { -ETIMEDOUT,     STATUS_TIMEOUT },
+        { -ECONNREFUSED,  STATUS_CONNECTION_REFUSED },
+        { -EHOSTUNREACH,  STATUS_HOST_UNREACHABLE },
+        { -EAGAIN,        STATUS_CANT_WAIT },
+        { -EINTR,         STATUS_CANCELLED },
+        { -EMSGSIZE,      STATUS_INVALID_BUFFER_SIZE },
+        { -EADDRINUSE,    STATUS_ADDRESS_ALREADY_EXISTS },
+    };
+    ULONG i;
 
-    case 0:
-        return STATUS_SUCCESS;
-
-    case -EPERM:
-    case -EACCES:
-        return STATUS_ACCESS_DENIED;
-
-    case -ENOENT:
-        return  STATUS_OBJECT_NAME_NOT_FOUND;
-
-    case -EFAULT:
-        return STATUS_ACCESS_VIOLATION;
-
-    case -ETOOSMALL:
-        return STATUS_BUFFER_TOO_SMALL;
-
-    case -EBADMSG:
-    case -EBADF:
-    case -EINVAL:
-    case -EFBIG:
-        return STATUS_INVALID_PARAMETER;
-
-    case -EBUSY:
-        return STATUS_DEVICE_BUSY;
-
-/*    case -ENOSYS:
-        return STATUS_NOT_IMPLEMENTED;*/
-
-    case -ENOSPC:
-        return STATUS_DISK_FULL;
-
-    case -EOPNOTSUPP:
-        return STATUS_NOT_SUPPORTED;
-
-/*    case -EDEADLK:
-        return STATUS_POSSIBLE_DEADLOCK;*/
-
-    case -EEXIST:
-        return STATUS_OBJECT_NAME_COLLISION;
-
-    case -EIO:
-        return STATUS_UNEXPECTED_IO_ERROR;
-
-    case -ENOTDIR:
-        return STATUS_NOT_A_DIRECTORY;
-
-    case -EISDIR:
-        return STATUS_FILE_IS_A_DIRECTORY;
-
-/*    case -ENOTEMPTY:
-        return STATUS_DIRECTORY_NOT_EMPTY;*/
-
-    case -ENODEV:
-        return STATUS_NO_SUCH_DEVICE;
-
-    case -ENXIO:
-        return STATUS_INVALID_ADDRESS;
-
-    case -EADDRNOTAVAIL:
-        return STATUS_INVALID_ADDRESS;
-
-    case -ENETDOWN:
-        return STATUS_UNEXPECTED_NETWORK_ERROR;
-
-    case -ENETUNREACH:
-        return STATUS_NETWORK_UNREACHABLE;
-
-    case -ECONNABORTED:
-        return STATUS_CONNECTION_ABORTED;
-
-    case -ECONNRESET:
-        return STATUS_CONNECTION_RESET;
-
-    case -ENOMEM:
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    case -ENOBUFS:
-        return STATUS_NO_MEMORY;
-
-    case -ENOTCONN:
-        return STATUS_INVALID_CONNECTION;
-
-    case -ESHUTDOWN:
-        return STATUS_CONNECTION_DISCONNECTED;
-
-    case -ETIMEDOUT:
-        return STATUS_TIMEOUT;
-
-    case -ECONNREFUSED:
-        return STATUS_CONNECTION_REFUSED;
-
-    case -EHOSTUNREACH:
-        return STATUS_HOST_UNREACHABLE;
-
-    case -EAGAIN:
-        return STATUS_CANT_WAIT;
-
-    case -EINTR:
-        return  STATUS_CANCELLED;
-
-    case -EMSGSIZE:
-        return STATUS_INVALID_BUFFER_SIZE;
-
-    case -EADDRINUSE:
-        return STATUS_ADDRESS_ALREADY_EXISTS;
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (map[i].err == rc)
+            return map[i].st;
     }
 
     return STATUS_UNSUCCESSFUL;

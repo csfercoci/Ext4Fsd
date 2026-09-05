@@ -92,6 +92,7 @@ struct inode {
     __u32               i_generation;
     __u32               i_version;
     __u32               i_flags;
+    __u32               i_orphan;           /* in-memory only: 1 = on s_last_orphan chain; never serialized */
 
     struct super_block *i_sb;               /* super_block */
     void               *i_priv;             /* EXT2_MCB */

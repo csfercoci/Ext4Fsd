@@ -211,11 +211,17 @@ static int count_tags(journal_t *journal, struct buffer_head *bh)
 
 		nr++;
 		tagp += tag_bytes;
-		if (!(tag->t_flags & cpu_to_be16(JBD2_FLAG_SAME_UUID)))
-			tagp += 16;
+		if (jbd2_has_feature_csum3(journal)) {
+			__u32 flags3 = be32_to_cpu(((journal_block_tag3_t *)tag)->t_flags);
 
-		if (tag->t_flags & cpu_to_be16(JBD2_FLAG_LAST_TAG))
-			break;
+			if (flags3 & JBD2_FLAG_LAST_TAG)
+				break;
+		} else {
+			if (!(tag->t_flags & cpu_to_be16(JBD2_FLAG_SAME_UUID)))
+				tagp += 16;
+			if (tag->t_flags & cpu_to_be16(JBD2_FLAG_LAST_TAG))
+				break;
+		}
 	}
 
 	return nr;
@@ -592,7 +598,11 @@ static int do_one_pass(journal_t *journal,
 				unsigned long io_block;
 
 				tag = (journal_block_tag_t *) tagp;
-				flags = be16_to_cpu(tag->t_flags);
+				/* csum3 stores t_flags as __be32; v1/v2 as __be16. */
+				if (jbd2_has_feature_csum3(journal))
+					flags = be32_to_cpu(((journal_block_tag3_t *)tag)->t_flags);
+				else
+					flags = be16_to_cpu(tag->t_flags);
 
 				io_block = next_log_block++;
 				wrap(journal, next_log_block);
@@ -673,7 +683,9 @@ static int do_one_pass(journal_t *journal,
 
 			skip_write:
 				tagp += tag_bytes;
-				if (!(flags & JBD2_FLAG_SAME_UUID))
+				/* csum3 tags have no UUID trailer. */
+				if (!jbd2_has_feature_csum3(journal) &&
+				    !(flags & JBD2_FLAG_SAME_UUID))
 					tagp += 16;
 
 				if (flags & JBD2_FLAG_LAST_TAG)

@@ -1427,6 +1427,8 @@ struct ext4_sb_info {
     unsigned long s_groups_count;	/* Number of groups in the fs */
     unsigned long s_itb_per_group;	/* Number of inode table blocks per group */
 	unsigned long s_clusters_per_group; /* Number of clusters in a group */
+	unsigned int s_cluster_bits;         /* Log2(blocks per cluster) */
+	unsigned int s_cluster_ratio;        /* Blocks per allocation cluster */
 
     int s_addr_per_block_bits;
     int s_desc_per_block_bits;

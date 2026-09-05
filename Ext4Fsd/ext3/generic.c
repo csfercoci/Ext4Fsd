@@ -517,7 +517,9 @@ Ext2InodeCacheInsertHashLocked(PEXT2_VCB Vcb, PEXT2_INODE_CACHE_ENTRY Entry)
 }
 
 /* Copy a cached inode into the caller's inode without clobbering the
-   caller's identity/ownership fields (i_priv points at the caller's Mcb). */
+   caller's identity/ownership fields (i_priv points at the caller's Mcb).
+   i_orphan is in-memory runtime state (s_last_orphan membership) and is
+   never decoded from disk - preserve it like i_priv. */
 static VOID
 Ext2InodeCacheCopyOut(struct inode *Dst, struct inode *Src)
 {
@@ -525,12 +527,14 @@ Ext2InodeCacheCopyOut(struct inode *Dst, struct inode *Src)
     void               *priv = Dst->i_priv;
     atomic_t            cnt  = Dst->i_count;
     __u32               ver  = Dst->i_version;
+    __u32               orph = Dst->i_orphan;
 
     *Dst = *Src;
     Dst->i_sb = sb;
     Dst->i_priv = priv;
     Dst->i_count = cnt;
     Dst->i_version = ver;
+    Dst->i_orphan = orph;
 }
 
 static VOID
@@ -3536,7 +3540,9 @@ int ext4_check_descriptors(struct super_block *sb)
 
         if (!ext4_group_desc_csum_verify(sb, i, gdp)) {
             printk(KERN_ERR "EXT4-fs: ext4_check_descriptors: "
-                   "Checksum for group %u failed.\n", i);
+                    "Checksum for group %u failed.\n", i);
+            __brelse(bh);
+            return 0;
         }
 
         if (!flexbg_flag)
@@ -3545,7 +3551,10 @@ int ext4_check_descriptors(struct super_block *sb)
         __brelse(bh);
     }
 
-    ext3_free_blocks_count_set(sbi->s_es, ext4_count_free_blocks(sb));
+    /* Group descriptor counters are allocation clusters on BIGALLOC;
+     * the superblock counter always remains in filesystem blocks. */
+    ext3_free_blocks_count_set(sbi->s_es,
+                               EXT4_C2B(sbi, ext4_count_free_blocks(sb)));
     sbi->s_es->s_free_inodes_count = cpu_to_le32(ext4_count_free_inodes(sb));
     return 1;
 }

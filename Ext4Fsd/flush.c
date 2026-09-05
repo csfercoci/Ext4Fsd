@@ -180,7 +180,10 @@ Ext2FlushFiles(
     NTSTATUS        Status;
 
     if (IsVcbReadOnly(Vcb)) {
-        return STATUS_SUCCESS;
+        /* Read-only normally means nothing to flush - but a volume that
+         * went read-only via journal abort dropped its pending commits;
+         * fsync must surface the failure instead of claiming durable. */
+        return Ext2JournalAbortStatus(Vcb);
     }
 
     IoStatus.Status = STATUS_SUCCESS;
@@ -293,7 +296,11 @@ Ext2Flush (IN PEXT2_IRP_CONTEXT IrpContext)
 
         ASSERT(IsMounted(Vcb));
         if (IsVcbReadOnly(Vcb)) {
-            Status =  STATUS_SUCCESS;
+            /* Success for a plain read-only volume; the abort error when
+             * the RO transition came from a journal abort (see
+             * Ext2JournalAbortStatus) so FlushFileBuffers tells the
+             * truth about undurable pending commits. */
+            Status = Ext2JournalAbortStatus(Vcb);
             __leave;
         }
 

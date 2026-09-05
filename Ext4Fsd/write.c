@@ -1456,16 +1456,22 @@ Ext2WriteComplete (IN PEXT2_IRP_CONTEXT IrpContext)
         Irp = IrpContext->Irp;
         IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
-        CcMdlWriteComplete(FileObject, &(IrpSp->Parameters.Write.ByteOffset), Irp->MdlAddress);
-        Irp->MdlAddress = NULL;
         Fcb = (PEXT2_FCB)FileObject->FsContext;
         if (Fcb && Fcb->Identifier.Type == EXT2FCB) {
+            /* Record the ordered range BEFORE CcMdlWriteComplete: that
+             * call can raise for failing MDL writes, and data=ordered
+             * must not lose the mark for data that already landed.  A
+             * conservative extra flush if the write later fails is
+             * harmless; a lost mark is not. */
             Ext2MarkOrderedDirtyRange(Fcb,
                                       IrpSp->Parameters.Write.ByteOffset.QuadPart,
                                       IrpSp->Parameters.Write.ByteOffset.QuadPart +
                                       IrpSp->Parameters.Write.Length);
             SetLongFlag(Fcb->Flags, FCB_FILE_MODIFIED);
         }
+
+        CcMdlWriteComplete(FileObject, &(IrpSp->Parameters.Write.ByteOffset), Irp->MdlAddress);
+        Irp->MdlAddress = NULL;
         Status = STATUS_SUCCESS;
 
     } __finally {

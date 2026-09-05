@@ -2109,6 +2109,10 @@ Ext2CheckSetBlock(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb, LONGLONG Block)
     group = (ULONG)(Block - EXT2_FIRST_DATA_BLOCK) / BLOCKS_PER_GROUP;
     dwBlk = (ULONG)(Block - EXT2_FIRST_DATA_BLOCK) % BLOCKS_PER_GROUP;
 
+    if (ext4_has_feature_bigalloc(&Vcb->sb)) {
+        dwBlk = EXT4_B2C(&Vcb->sbi, dwBlk);
+    }
+
     gd = ext4_get_group_desc(&Vcb->sb, group, &gb);
     if (!gd) {
         return FALSE;
@@ -2123,6 +2127,10 @@ Ext2CheckSetBlock(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb, LONGLONG Block)
             Length = BLOCKS_PER_GROUP;
     } else {
         Length = BLOCKS_PER_GROUP;
+    }
+
+    if (ext4_has_feature_bigalloc(&Vcb->sb)) {
+        Length = EXT4_NUM_B2C(&Vcb->sbi, Length);
     }
 
     if (dwBlk >= Length) {
@@ -2557,6 +2565,9 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
     ULONG                       ChangeCount = 0, features;
     CC_FILE_SIZES               FileSizes;
     int                         i, has_huge_files;
+    ULONG                       BlockLog, ClusterLog;
+    ULONG                       ClusterBits, ClusterRatio;
+    ULONG                       BlocksPerGroup, ClustersPerGroup;
 
     BOOLEAN                     VcbResourceInitialized = FALSE;
     BOOLEAN                     NotifySyncInitialized = FALSE;
@@ -2571,8 +2582,16 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             __leave;
         }
 
+        DEBUG(DL_INF, ("Ext2InitializeVcb: ENTER magic=0x%x incompat=0x%x ro_compat=0x%x compat=0x%x\n",
+                       le16_to_cpu(sb->s_magic),
+                       le32_to_cpu(sb->s_feature_incompat),
+                       le32_to_cpu(sb->s_feature_ro_compat),
+                       le32_to_cpu(sb->s_feature_compat)));
+
         /* Reject mounting volume if we encounter unsupported incompat features */
         if (FlagOn(sb->s_feature_incompat, ~EXT4_FEATURE_INCOMPAT_SUPP)) {
+            DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED unsupported incompat=0x%x\n",
+                           le32_to_cpu(sb->s_feature_incompat) & ~EXT4_FEATURE_INCOMPAT_SUPP));
             Status = STATUS_UNRECOGNIZED_VOLUME;
             __leave;
         }
@@ -2594,8 +2613,13 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             Vcb->IsExt4fs = TRUE;
         }
 
-        /* check block size */
-        Vcb->BlockSize  = (EXT2_MIN_BLOCK_SIZE << sb->s_log_block_size);
+        /* Check the shift before deriving the block size from disk data. */
+        BlockLog = le32_to_cpu(sb->s_log_block_size);
+        if (BlockLog > 6) {
+            Status = STATUS_UNRECOGNIZED_VOLUME;
+            __leave;
+        }
+        Vcb->BlockSize  = (EXT2_MIN_BLOCK_SIZE << BlockLog);
         /* we cannot handle volume with block size bigger than 64k */
         if (Vcb->BlockSize > EXT2_MAX_USER_BLKSIZE) {
             Status = STATUS_UNRECOGNIZED_VOLUME;
@@ -2816,11 +2840,60 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         Vcb->sb.s_fs_info = &Vcb->sbi;
 
         Vcb->sbi.s_es = sb;
-        Vcb->sbi.s_blocks_per_group = sb->s_blocks_per_group;
         Vcb->sbi.s_first_ino = sb->s_first_ino;
         Vcb->sbi.s_desc_size = sb->s_desc_size;
-        Vcb->sbi.s_clusters_per_group = sb->s_clusters_per_group;
         Vcb->sbi.s_inode_size = sb->s_inode_size;
+
+        if (ext4_has_feature_metadata_csum(&Vcb->sb) &&
+            sb->s_checksum_type != EXT4_CRC32C_CHKSUM) {
+            DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED bad checksum_type=%d\n", sb->s_checksum_type));
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            __leave;
+        }
+
+        if (!ext4_superblock_csum_verify(&Vcb->sb, sb)) {
+            DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED bad superblock checksum\n"));
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            __leave;
+        }
+
+        BlocksPerGroup = le32_to_cpu(sb->s_blocks_per_group);
+        ClustersPerGroup = le32_to_cpu(sb->s_clusters_per_group);
+        if (BlocksPerGroup == 0 || BlocksPerGroup > Vcb->BlockSize * 8) {
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            __leave;
+        }
+
+        if (ext4_has_feature_bigalloc(&Vcb->sb)) {
+            ClusterLog = le32_to_cpu(sb->s_log_cluster_size);
+            if (!EXT3_HAS_INCOMPAT_FEATURE(&Vcb->sb,
+                                           EXT4_FEATURE_INCOMPAT_EXTENTS) ||
+                le32_to_cpu(sb->s_first_data_block) != 0 ||
+                ClusterLog < BlockLog ||
+                ClusterLog > EXT4_MAX_CLUSTER_LOG_SIZE) {
+                Status = STATUS_DISK_CORRUPT_ERROR;
+                __leave;
+            }
+
+            ClusterBits = ClusterLog - BlockLog;
+            ClusterRatio = 1UL << ClusterBits;
+            if (ClustersPerGroup == 0 ||
+                ClustersPerGroup > Vcb->BlockSize * 8 ||
+                (ClustersPerGroup & 7) != 0 ||
+                ClustersPerGroup > (ULONG)-1 / ClusterRatio ||
+                BlocksPerGroup != ClustersPerGroup * ClusterRatio) {
+                Status = STATUS_DISK_CORRUPT_ERROR;
+                __leave;
+            }
+        } else {
+            ClusterBits = 0;
+            ClusterRatio = 1;
+            ClustersPerGroup = BlocksPerGroup;
+        }
+
+        Vcb->sbi.s_cluster_bits = ClusterBits;
+        Vcb->sbi.s_cluster_ratio = ClusterRatio;
+        Vcb->sbi.s_clusters_per_group = ClustersPerGroup;
 
         /* Precompute checksum seed for all metadata */
         if (ext4_has_feature_csum_seed(&Vcb->sb))
@@ -2840,9 +2913,9 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             Vcb->sbi.s_desc_size = EXT4_MIN_DESC_SIZE;
         }
 
-        Vcb->sbi.s_blocks_per_group = sb->s_blocks_per_group;
-        Vcb->sbi.s_inodes_per_group = sb->s_inodes_per_group;
-        if (EXT3_INODES_PER_GROUP(&Vcb->sb) == 0) {
+        Vcb->sbi.s_blocks_per_group = BlocksPerGroup;
+        Vcb->sbi.s_inodes_per_group = le32_to_cpu(sb->s_inodes_per_group);
+        if (Vcb->sbi.s_inodes_per_group == 0) {
             Status = STATUS_DISK_CORRUPT_ERROR;
             __leave;
         }
@@ -2932,22 +3005,35 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                                Vcb->sbi.s_desc_per_block;
         /* load all gorup desc */
         if (!Ext2LoadGroup(Vcb)) {
+            DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED Ext2LoadGroup failed\n"));
             Status = STATUS_UNSUCCESSFUL;
             __leave;
         }
         GroupLoaded = TRUE;
 
-        /* recovery journal for ext3/ext4 */
+        /* BIGALLOC is read-only until all allocation and truncate paths
+         * operate on allocation clusters instead of bitmap blocks. */
         if (Vcb->IsExt3fs || Vcb->IsExt4fs) {
-            Ext2RecoverJournal(IrpContext, Vcb);
-            if (IsFlagOn(Vcb->Flags, VCB_JOURNAL_RECOVER)) {
-                SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-            }
-            /* finish unfinished deletes left in the orphan list */
-            Ext2ProcessOrphanList(IrpContext, Vcb);
+            if (IsVcbReadOnly(Vcb)) {
+                if (ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
+                    DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED dirty RO volume (journal needs recovery)\n"));
+                    Status = STATUS_VOLUME_DIRTY;
+                    __leave;
+                }
+                /* ORPHAN_PRESENT and s_last_orphan are advisory hints, not
+                 * corruption.  On a read-only mount we cannot perform orphan
+                 * cleanup anyway, so accept the volume as-is.  Only
+                 * JOURNAL_NEEDS_RECOVERY indicates uncommitted journal data
+                 * that truly makes the on-disk state inconsistent. */
 
-            /* Start kjournald for async journal commits */
-            Ext2StartKjournald(Vcb);
+            } else {
+                if (Ext2RecoverJournal(IrpContext, Vcb) != 0) {
+                    Status = STATUS_UNSUCCESSFUL;
+                    __leave;
+                }
+                Ext2ProcessOrphanList(IrpContext, Vcb);
+                Ext2StartKjournald(Vcb);
+            }
         }
 
         /* Now allocating the mcb for root ... */
@@ -2979,6 +3065,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         Vcb->McbTree->Inode.i_ino = EXT2_ROOT_INO;
         Vcb->McbTree->Inode.i_sb = &Vcb->sb;
         if (!Ext2LoadInode(Vcb, &Vcb->McbTree->Inode)) {
+            DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED Ext2LoadInode(root) failed\n"));
             DbgBreak();
             Status = STATUS_CANT_WAIT;
             __leave;
@@ -2994,7 +3081,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             Vcb->McbTree->CreationTime = Ext2GetInodeTime(Vcb->McbTree->Inode.i_ctime, Vcb->McbTree->Inode.i_ctime_extra);
 
         /* check bitmap if user specifies it */
-        if (IsFlagOn(Ext2Global->Flags, EXT2_CHECKING_BITMAP)) {
+        if (IsFlagOn(Ext2Global->Flags, EXT2_CHECKING_BITMAP) && !IsVcbReadOnly(Vcb)) {
             Ext2CheckBitmapConsistency(IrpContext, Vcb);
         }
 
@@ -3006,9 +3093,12 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
 
         SetLongFlag(Vcb->Flags, VCB_INITIALIZED);
 
+        DEBUG(DL_INF, ("Ext2InitializeVcb: SUCCESS volume mounted\n"));
+
     } __finally {
 
         if (!NT_SUCCESS(Status)) {
+            DEBUG(DL_ERR, ("Ext2InitializeVcb: FAILED Status=0x%x\n", Status));
 
             if (Vcb->McbTree) {
                 Ext2FreeMcb(Vcb, Vcb->McbTree);

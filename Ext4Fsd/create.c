@@ -1544,7 +1544,12 @@ Openit:
 
                             if (Fcb->NonCachedOpenCount == Fcb->OpenHandleCount) {
 
-                                if (!IsVcbReadOnly(Vcb)) {
+                                if (!IsVcbReadOnly(Vcb) || Ext2JournalAborted(Vcb)) {
+                                    /* Mount-time RO has no dirty cache; a
+                                     * journal-aborted volume does - flush
+                                     * before the purge below discards it
+                                     * (data writeback survives abort,
+                                     * like Linux remount-ro). */
                                     RtlZeroMemory(&FlushStatus, sizeof(FlushStatus));
                                     CcFlushCache(&Fcb->SectionObject, NULL, 0, &FlushStatus);
                                     if (NT_SUCCESS(FlushStatus.Status)) {

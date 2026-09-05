@@ -23,7 +23,7 @@ cmd /c "call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary
 
 ## Verify a change
 
-- **Unit (host):** `tests/build_test.bat` — userland tests against driver headers (17/17). VS 2026 dev cmd prompt. Header-level only; does NOT exercise the kernel driver.
+- **Unit (host):** none in this branch — the historical `tests/` dir is not tracked at HEAD (`git log --all -- tests/` finds it only in an old restructure commit). Verification = build + kernel testing below.
 - **Kernel (VM):** see `docs/testing.md` — VM setup, `vmrun` usage, install-after-reboot rule, stress + persist workflow. `ASSERT()` is compiled out in Release (`DBG=0`) — never rely on it for runtime safety.
 
 ## Detailed docs (read the relevant one before working)
@@ -37,6 +37,7 @@ cmd /c "call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary
 
 - Default CodePage **utf8** when registry unset; invalid registry falls back to **default** (system ANSI); volume inherits global; surrogate-aware UTF-8 codec
 - Inode cache, MCB child hash, per-FCB ordered dirty ranges, rename preallocate-before-delete
-- Journal: multi-descriptor tags for small blocks; no head rollback after durable commit (abort instead); real commit ordering + disk flush barriers; `JournalCommittedSeq` fsync wait
-- Orphan on truncate fail / truncate-orphan nlink>0 (FCB syncs i_size on async orphan); bitmaps journaled with undo on DirtyMetadata fail; failed commit requeues handle
-- Perf: 15ms fsync batch only when concurrent forcers; bulk flush one commit; shared ordered-range flush; dir enum validates name_len
+- Journal: multi-descriptor tags for small blocks; no head rollback after durable commit (abort instead); real commit ordering + disk flush barriers; `JournalCommittedSeq` fsync wait; csum v2/v3 tag/desc/commit checksums + ESCAPE
+- Orphan on truncate fail / truncate-orphan nlink>0 (FCB syncs i_size on async orphan); bitmaps journaled with undo on DirtyMetadata fail; in-memory `i_orphan` bit makes OrphanAdd idempotent (no chain cycles)
+- Journal abort: fatal commit failure (-EIO/-EINVAL/-ENOSPC/aborted) drops the handle, `jbd2_journal_abort` + volume read-only (`Ext2JournalAbortVolume`); start refuses handles on aborted journal; only `-ENOMEM` requeues; teardown discards remaining FIFO
+- Perf: 15ms fsync batch only when concurrent forcers; bulk flush one commit; shared ordered-range flush; dir enum validates name_len; ordered flush uses stack batches (no pool alloc, never flushes under FcbLock)

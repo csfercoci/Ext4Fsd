@@ -2208,6 +2208,7 @@ Ext2MountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
 
         Status = Ext2LoadSuper(Vcb, FALSE, &Ext2Sb);
         if (!NT_SUCCESS(Status)) {
+            DEBUG(DL_ERR, ("Ext2MountVolume: Ext2LoadSuper failed Status=0x%x\n", Status));
             Vcb = NULL;
             Status = STATUS_UNRECOGNIZED_VOLUME;
             __leave;
@@ -2218,6 +2219,7 @@ Ext2MountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
         if (Ext2Sb->s_magic == EXT2_SUPER_MAGIC) {
             DEBUG(DL_INF, ( "Volume of ext2 file system is found.\n"));
         } else  {
+            DEBUG(DL_ERR, ("Ext2MountVolume: bad magic=0x%x\n", Ext2Sb->s_magic));
             Status = STATUS_UNRECOGNIZED_VOLUME;
             Vcb = NULL;
             __leave;
@@ -2260,10 +2262,6 @@ Ext2MountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
                                         &Vcb->SuperBlock->s_uuid[0], 16)) ) {
                     ClearFlag(OldVcb->Flags, VCB_MOUNTED);
                 }
-            }
-
-            if (!ext4_superblock_csum_verify(&Vcb->sb, Ext2Sb)) {
-                DEBUG(DL_ERR, ( "Found ext4 filesystem with invalid superblock checksum. Run e2fsck?\n"));
             }
 
             /* update fs mount time */
@@ -2862,7 +2860,12 @@ Ext2PurgeFile ( IN PEXT2_FCB Fcb,
     ASSERT((Fcb->Identifier.Type == EXT2FCB) &&
            (Fcb->Identifier.Size == sizeof(EXT2_FCB)));
 
-    if (!IsVcbReadOnly(Fcb->Vcb) && FlushBeforePurge) {
+    if (FlushBeforePurge && (!IsVcbReadOnly(Fcb->Vcb) || Ext2JournalAborted(Fcb->Vcb))) {
+        /* Skip the flush only for mount-time read-only (no dirty cache can
+         * exist there).  A journal-aborted volume still holds dirty file
+         * data - flush it before the purge below discards it; data blocks
+         * do not need the journal (Linux keeps data writeback after
+         * remount-ro). */
         DEBUG(DL_INF, ( "Ext2PurgeFile: CcFlushCache on %wZ.\n",
                         &Fcb->Mcb->FullName));
         ExAcquireSharedStarveExclusive(&Fcb->PagingIoResource, TRUE);

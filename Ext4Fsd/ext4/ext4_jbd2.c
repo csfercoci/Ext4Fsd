@@ -85,6 +85,79 @@ static int journal_wait_for_writes(struct buffer_head **bufs, int nbufs)
     return err;
 }
 
+static void
+journal_write_block_tag(
+    journal_t *journal,
+    char *tag_ptr,
+    struct buffer_head *data_copy,
+    sector_t home_block,
+    __u16 flags,
+    __u32 sequence)
+{
+    __u32 csum32 = 0;
+
+    if (jbd2_journal_has_csum_v2or3(journal)) {
+        __be32 seq = cpu_to_be32(sequence);
+
+        csum32 = jbd2_chksum(journal, journal->j_csum_seed,
+                             (__u8 *)&seq, sizeof(seq));
+        csum32 = jbd2_chksum(journal, csum32, data_copy->b_data,
+                             journal->j_blocksize);
+    }
+
+    if (jbd2_has_feature_csum3(journal)) {
+        journal_block_tag3_t *tag3 = (journal_block_tag3_t *)tag_ptr;
+
+        tag3->t_blocknr = cpu_to_be32((__u32)(home_block & 0xFFFFFFFF));
+        tag3->t_flags = cpu_to_be32(flags);
+        tag3->t_blocknr_high = cpu_to_be32((__u32)(home_block >> 32));
+        tag3->t_checksum = cpu_to_be32(csum32);
+    } else {
+        journal_block_tag_t *tag = (journal_block_tag_t *)tag_ptr;
+
+        tag->t_blocknr = cpu_to_be32((__u32)(home_block & 0xFFFFFFFF));
+        tag->t_checksum = cpu_to_be16((__u16)csum32);
+        tag->t_flags = cpu_to_be16(flags);
+        if (jbd2_has_feature_64bit(journal))
+            tag->t_blocknr_high = cpu_to_be32((__u32)(home_block >> 32));
+    }
+}
+
+static void
+journal_descriptor_block_csum_set(journal_t *journal, struct buffer_head *bh)
+{
+    struct jbd2_journal_block_tail *tail;
+    __u32 csum;
+
+    if (!jbd2_journal_has_csum_v2or3(journal))
+        return;
+
+    tail = (struct jbd2_journal_block_tail *)(bh->b_data + journal->j_blocksize -
+            sizeof(struct jbd2_journal_block_tail));
+    tail->t_checksum = 0;
+    csum = jbd2_chksum(journal, journal->j_csum_seed, bh->b_data,
+                       journal->j_blocksize);
+    tail->t_checksum = cpu_to_be32(csum);
+}
+
+static void
+journal_commit_block_csum_set(journal_t *journal, struct buffer_head *bh)
+{
+    struct commit_header *h;
+    __u32 csum;
+
+    if (!jbd2_journal_has_csum_v2or3(journal))
+        return;
+
+    h = (struct commit_header *)bh->b_data;
+    h->h_chksum_type = JBD2_CRC32C_CHKSUM;
+    h->h_chksum_size = JBD2_CRC32_CHKSUM_SIZE;
+    RtlZeroMemory(h->h_chksum, sizeof(h->h_chksum));
+    csum = jbd2_chksum(journal, journal->j_csum_seed, bh->b_data,
+                       journal->j_blocksize);
+    h->h_chksum[0] = cpu_to_be32(csum);
+}
+
 /*
  * Minimal NT-native journal commit: write dirty buffers to journal,
  * wait for I/O, then write to home locations.
@@ -137,7 +210,17 @@ static int journal_commit_sync(struct ext4_handle *eh)
     if (tag_bytes == 0 || blocksize <= (int)sizeof(journal_header_t))
         return -EINVAL;
 
-    tags_per_desc = (blocksize - (int)sizeof(journal_header_t)) / (int)tag_bytes;
+    {
+        int desc_avail = blocksize - (int)sizeof(journal_header_t);
+
+        if (jbd2_journal_has_csum_v2or3(journal))
+            desc_avail -= (int)sizeof(struct jbd2_journal_block_tail);
+        if (!jbd2_has_feature_csum3(journal))
+            desc_avail -= 16; /* first tag carries the 16-byte journal UUID */
+        if (desc_avail <= 0)
+            return -EINVAL;
+        tags_per_desc = desc_avail / (int)tag_bytes;
+    }
     if (tags_per_desc < 1)
         return -EINVAL;
 
@@ -151,7 +234,15 @@ static int journal_commit_sync(struct ext4_handle *eh)
         return -ENOSPC;
 
     revoke_entry_sz = jbd2_has_feature_64bit(journal) ? 8 : 4;
-    revoke_per_block = (blocksize - sizeof(jbd2_journal_revoke_header_t)) / revoke_entry_sz;
+    {
+        int revoke_avail = blocksize - (int)sizeof(jbd2_journal_revoke_header_t);
+
+        if (jbd2_journal_has_csum_v2or3(journal))
+            revoke_avail -= (int)sizeof(struct jbd2_journal_block_tail);
+        if (revoke_avail <= 0)
+            return -EINVAL;
+        revoke_per_block = revoke_avail / revoke_entry_sz;
+    }
     if (eh->nrevoked > 0) {
         if (revoke_per_block < 1)
             return -EINVAL;
@@ -264,6 +355,8 @@ static int journal_commit_sync(struct ext4_handle *eh)
 
         tag_ptr = jbh->b_data + sizeof(journal_header_t);
         tag_end = jbh->b_data + blocksize;
+        if (jbd2_journal_has_csum_v2or3(journal))
+            tag_end -= sizeof(struct jbd2_journal_block_tail);
 
         if (eh->nbuffers > 0) {
             n_this = eh->nbuffers - buf_idx;
@@ -275,28 +368,70 @@ static int journal_commit_sync(struct ext4_handle *eh)
 
         for (k = 0; k < n_this; k++) {
             struct buffer_head *bh = eh->buffers[buf_idx + k];
-            journal_block_tag_t *tag;
+            struct buffer_head *copy;
             __u16 flags = 0;
+            int tag_span = (int)tag_bytes;
 
-            if (tag_ptr + tag_bytes > tag_end) {
+            /* Non-csum3 (v1/v2) tags carry the 16-byte journal UUID after
+             * the first tag of each descriptor; later tags set SAME_UUID
+             * to omit it.  The recovery walk (count_tags / replay) strides
+             * tag_bytes+16 past a non-SAME_UUID tag, so the writer must
+             * emit the UUID or multi-tag descriptors misparse and committed
+             * transactions are lost or mis-replayed on crash recovery. */
+            if (!jbd2_has_feature_csum3(journal)) {
+                if (k == 0)
+                    tag_span += 16;
+                else
+                    flags |= JBD2_FLAG_SAME_UUID;
+            }
+
+            if (tag_ptr + tag_span > tag_end) {
                 err = -EIO;
                 brelse(jbh);
                 goto out_wait_journal;
             }
 
-            tag = (journal_block_tag_t *)tag_ptr;
+            copy = sb_getblk_zero(eh->sb, (sector_t)data_phys[buf_idx + k]);
+            if (!copy) {
+                err = -ENOMEM;
+                brelse(jbh);
+                goto out_wait_journal;
+            }
+
+            memcpy(copy->b_data, bh->b_data, blocksize);
+            /* Linux jbd2: if the first 4 bytes look like a journal
+             * header, replace them with zeros and set ESCAPE so
+             * recovery does not treat this data copy as a descriptor. */
+            if (*((__be32 *)copy->b_data) == cpu_to_be32(JBD2_MAGIC_NUMBER)) {
+                *((__be32 *)copy->b_data) = 0;
+                flags |= JBD2_FLAG_ESCAPE;
+            }
             if (buf_idx + k == eh->nbuffers - 1)
                 flags |= JBD2_FLAG_LAST_TAG;
 
-            tag->t_blocknr = cpu_to_be32((__u32)(bh->b_blocknr & 0xFFFFFFFF));
-            tag->t_flags = cpu_to_be16(flags);
-            tag->t_checksum = 0;
-            if (tag_bytes >= sizeof(journal_block_tag_t)) {
-                tag->t_blocknr_high = cpu_to_be32((__u32)(bh->b_blocknr >> 32));
+            journal_write_block_tag(journal, tag_ptr, copy, bh->b_blocknr,
+                                    flags, journal->j_transaction_sequence);
+            tag_ptr += tag_bytes;
+            if (tag_span > (int)tag_bytes) {
+                memcpy(tag_ptr, journal->j_superblock->s_uuid, 16);
+                tag_ptr += 16;
             }
 
-            tag_ptr += tag_bytes;
+            set_buffer_dirty(copy);
+            mark_buffer_dirty(copy);
+            set_buffer_uptodate(copy);
+            get_bh(copy);
+            err = submit_bh(WRITE, copy);
+            wbufs[nwbufs++] = copy;
+            if (err) {
+                brelse(jbh);
+                goto out_wait_journal;
+            }
+
+            home_bufs[nhome++] = bh;
         }
+
+        journal_descriptor_block_csum_set(journal, jbh);
 
         set_buffer_dirty(jbh);
         mark_buffer_dirty(jbh);
@@ -311,27 +446,6 @@ static int journal_commit_sync(struct ext4_handle *eh)
         if (err)
             goto out_wait_journal;
 
-        for (k = 0; k < n_this; k++) {
-            struct buffer_head *bh = eh->buffers[buf_idx + k];
-
-            jbh = sb_getblk_zero(eh->sb, (sector_t)data_phys[buf_idx + k]);
-            if (!jbh) {
-                err = -ENOMEM;
-                goto out_wait_journal;
-            }
-
-            memcpy(jbh->b_data, bh->b_data, blocksize);
-            set_buffer_dirty(jbh);
-            mark_buffer_dirty(jbh);
-            set_buffer_uptodate(jbh);
-            get_bh(jbh);
-            err = submit_bh(WRITE, jbh);
-            wbufs[nwbufs++] = jbh;
-            if (err)
-                goto out_wait_journal;
-
-            home_bufs[nhome++] = bh;
-        }
         buf_idx += n_this;
     }
 
@@ -376,6 +490,8 @@ static int journal_commit_sync(struct ext4_handle *eh)
 
             rhdr->r_count = cpu_to_be32(sizeof(jbd2_journal_revoke_header_t) +
                                         n_this * revoke_entry_sz);
+
+            journal_descriptor_block_csum_set(journal, jbh);
 
             set_buffer_dirty(jbh);
             mark_buffer_dirty(jbh);
@@ -436,6 +552,8 @@ static int journal_commit_sync(struct ext4_handle *eh)
         KeQuerySystemTimePrecise(&li);
         commit->h_commit_sec = cpu_to_be64((__u64)(li.QuadPart / 10000000));
         commit->h_commit_nsec = cpu_to_be32((__u32)((li.QuadPart % 10000000) * 100));
+
+        journal_commit_block_csum_set(journal, jbh);
 
         set_buffer_dirty(jbh);
         mark_buffer_dirty(jbh);
@@ -563,6 +681,14 @@ handle_t *__ext4_journal_start_sb(void *icb, struct super_block *sb, unsigned in
 
     journal = EXT4_SB(sb)->s_journal;
     if (!journal) return &no_journal;
+
+    /* Refuse new transactions on a dead journal: every later commit fails
+     * fast with -EIO (journal_commit_sync), so admitting handles would grow
+     * the pending FIFO (and its pinned bh references) without bound until
+     * unmount.  Mirrors jbd2 start semantics; the volume is also switched
+     * read-only by Ext2JournalAbortVolume when the abort is published. */
+    if (is_journal_aborted(journal))
+        return (handle_t *)ERR_PTR(-EIO);
 
     eh = (struct ext4_handle *)kmalloc(sizeof(*eh), GFP_KERNEL);
     if (!eh) {
@@ -817,17 +943,31 @@ int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
  * Called BEFORE metadata journal commit — ensures data blocks
  * referenced by metadata are physically on disk, like Linux
  * ext4 data=ordered mode.  Without this, a crash after metadata
- * commit could leave metadata pointing to stale/unwritten data.
+ * commit could leave metadata pointing at stale/unwritten data.
  *
  * Safe to call from any context (kjournald, overflow path, flush).
  *
- * The FcbList is snapshotted under FcbLock SHARED with one reference
- * taken per FCB, and the CcFlushCache calls run with the lock
- * released: holding FcbLock across a synchronous flush per modified
+ * The FcbList is walked in batches snapshotted under FcbLock SHARED with
+ * one reference taken per FCB, and the CcFlushCache calls run with the
+ * lock released: holding FcbLock across a synchronous flush per modified
  * file blocked every FcbLock-exclusive waiter (create/close, the FCB
- * reaper) for the duration of each commit cycle.  The reference keeps
- * the reaper away (it skips ReferenceCount > 0 under FcbLock
- * exclusive), so the FCB stays alive without the lock.
+ * reaper) for the duration of each commit cycle.  The reference keeps the
+ * reaper away (it skips ReferenceCount > 0 under FcbLock exclusive), so
+ * the FCB stays alive without the lock.
+ *
+ * The batch is a stack array, so the commit path has no allocation
+ * failure mode (the old pool-alloc fallback flushed inline UNDER FcbLock
+ * - the exact stall this design avoids).  The last FCB of a full batch
+ * keeps its reference across iterations as the resume cursor: the reaper
+ * never unlinks a referenced FCB, so the node (and its list linkage)
+ * stays valid for the next Anchor->Next read under FcbLock.
+ *
+ * The walk is bounded by a tail marker snapshotted on the first lock
+ * acquisition: new FCBs are inserted at the list TAIL, so a cursor walk
+ * under sustained create/write churn would otherwise chase the tail
+ * forever and the commit that triggered this ordered flush would never
+ * run (livelock).  FCBs created after the snapshot keep
+ * FCB_FILE_MODIFIED and are flushed by the next commit cycle.
  *
  * References are dropped with a bare Ext2DerefXcb, NOT Ext2ReleaseFcb:
  * the overflow path (__ext4_journal_stop) runs in a caller thread that
@@ -837,72 +977,109 @@ int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
  * to 0 here stays on FcbList with its old TsDrop until the reaper
  * frees it.
  */
+#define EXT2_ORDERED_FLUSH_BATCH 64
+
 static NTSTATUS
 Ext2FlushDirtyData(PEXT2_VCB Vcb)
 {
-    PEXT2_FCB Fcb;
-    PLIST_ENTRY ListEntry;
-    LIST_ENTRY FlushList;
-    PEXT2_FLUSH_FCB_ENTRY Entry;
     NTSTATUS Status = STATUS_SUCCESS;
-    NTSTATUS FlushStatus;
+    PEXT2_FCB Anchor = NULL;
+    PEXT2_FCB TailMark = NULL;
+    BOOLEAN Done = FALSE;
 
     if (IsVcbReadOnly(Vcb))
         return STATUS_SUCCESS;
 
-    InitializeListHead(&FlushList);
+    while (!Done) {
+        PEXT2_FCB Batch[EXT2_ORDERED_FLUSH_BATCH];
+        PEXT2_FCB Fcb;
+        PLIST_ENTRY Link;
+        ULONG n = 0;
+        ULONG i;
 
-    ExAcquireResourceSharedLite(&Vcb->FcbLock, TRUE);
+        ExAcquireResourceSharedLite(&Vcb->FcbLock, TRUE);
 
-    for (ListEntry = Vcb->FcbList.Flink;
-         ListEntry != &Vcb->FcbList;
-         ListEntry = ListEntry->Flink) {
+        if (!TailMark) {
+            /* Snapshot the tail once: the reference keeps the marker
+             * linked (reaper skips ReferenceCount > 0) so the walk can
+             * always recognize it - even when the marker itself fails
+             * the modified-file filters below. */
+            if (!IsListEmpty(&Vcb->FcbList)) {
+                TailMark = CONTAINING_RECORD(Vcb->FcbList.Blink, EXT2_FCB, Next);
+                Ext2ReferXcb(&TailMark->ReferenceCount);
+            }
+        }
 
-        Fcb = CONTAINING_RECORD(ListEntry, EXT2_FCB, Next);
+        Link = Anchor ? Anchor->Next.Flink : Vcb->FcbList.Flink;
+        for (; Link != &Vcb->FcbList; Link = Link->Flink) {
 
-        if (IsDirectory(Fcb))
-            continue;
-        if (IsFlagOn(Fcb->Flags, FCB_DELETE_PENDING))
-            continue;
-        if (Fcb->SectionObject.DataSectionObject == NULL)
-            continue;
-        /* Ordered mode only needs ranges whose data was actually written
-         * since the last ordered flush.  Flushing the whole file on every
-         * commit rewrites the same growing copy target over and over. */
-        if (!IsFlagOn(Fcb->Flags, FCB_FILE_MODIFIED))
-            continue;
+            Fcb = CONTAINING_RECORD(Link, EXT2_FCB, Next);
 
-        Entry = Ext2AllocatePool(NonPagedPool, sizeof(EXT2_FLUSH_FCB_ENTRY),
-                                 EXT2_FLIST_MAGIC);
-        if (!Entry) {
-            /* Can't defer this one: flush inline. */
-            FlushStatus = Ext2FlushFcbOrderedData(Fcb);
+            if (!IsDirectory(Fcb) &&
+                !IsFlagOn(Fcb->Flags, FCB_DELETE_PENDING) &&
+                Fcb->SectionObject.DataSectionObject != NULL &&
+                /* Ordered mode only needs ranges whose data was actually
+                 * written since the last ordered flush.  Flushing the
+                 * whole file on every commit rewrites the same growing
+                 * copy target over and over. */
+                IsFlagOn(Fcb->Flags, FCB_FILE_MODIFIED)) {
+
+                Ext2ReferXcb(&Fcb->ReferenceCount);
+                Batch[n++] = Fcb;
+            }
+
+            if (Fcb == TailMark) {
+                /* Reached the snapshot boundary: stop after this batch. */
+                Done = TRUE;
+                break;
+            }
+
+            if (n == EXT2_ORDERED_FLUSH_BATCH)
+                break;
+        }
+
+        if (Link == &Vcb->FcbList) {
+            /* List exhausted (empty when we started, or nothing left to
+             * visit) - nothing further either way. */
+            Done = TRUE;
+        }
+
+        ExReleaseResourceLite(&Vcb->FcbLock);
+
+        if (n == 0)
+            break;
+
+        for (i = 0; i < n; i++) {
+            NTSTATUS FlushStatus = Ext2FlushFcbOrderedData(Batch[i]);
             if (NT_SUCCESS(Status) && !NT_SUCCESS(FlushStatus)) {
                 Status = FlushStatus;
             }
-            continue;
         }
 
-        Ext2ReferXcb(&Fcb->ReferenceCount);
-        Entry->Fcb = Fcb;
-        InsertTailList(&FlushList, &Entry->Link);
+        if (Done) {
+            for (i = 0; i < n; i++) {
+                Ext2DerefXcb(&Batch[i]->ReferenceCount);
+            }
+            break;
+        }
+
+        /* Full batch mid-walk: transfer the last reference to the cursor
+         * and drop the rest.  The cursor reference keeps the node linked
+         * so the next iteration can safely resume from Anchor->Next. */
+        if (Anchor) {
+            Ext2DerefXcb(&Anchor->ReferenceCount);
+        }
+        Anchor = Batch[n - 1];
+        for (i = 0; i < n - 1; i++) {
+            Ext2DerefXcb(&Batch[i]->ReferenceCount);
+        }
     }
 
-    ExReleaseResourceLite(&Vcb->FcbLock);
-
-    while (!IsListEmpty(&FlushList)) {
-
-        ListEntry = RemoveHeadList(&FlushList);
-        Entry = CONTAINING_RECORD(ListEntry, EXT2_FLUSH_FCB_ENTRY, Link);
-        Fcb = Entry->Fcb;
-        Ext2FreePool(Entry, EXT2_FLIST_MAGIC);
-
-        FlushStatus = Ext2FlushFcbOrderedData(Fcb);
-        if (NT_SUCCESS(Status) && !NT_SUCCESS(FlushStatus)) {
-            Status = FlushStatus;
-        }
-
-        Ext2DerefXcb(&Fcb->ReferenceCount);
+    if (Anchor) {
+        Ext2DerefXcb(&Anchor->ReferenceCount);
+    }
+    if (TailMark) {
+        Ext2DerefXcb(&TailMark->ReferenceCount);
     }
 
     return Status;
@@ -953,6 +1130,88 @@ Ext2RequeueJournalHandleFront(
     mutex_unlock(&journal->j_checkpoint_mutex);
 }
 
+/*
+ * Publish a fatal journal failure as volume state:
+ *  - record the errno for Ext2JournalForceCommit waiters
+ *  - switch the volume read-only so no new mutations reach disk without
+ *    their atomic commit record (write dispatch, create and fast IO all
+ *    gate on IsVcbReadOnly)
+ *  - wake kjournald so its drain loop drops every queued handle
+ * Idempotent; safe from any context (takes no journal locks).
+ */
+static VOID
+Ext2JournalAbortVolume(PEXT2_VCB Vcb, int err)
+{
+    if (err)
+        InterlockedExchange(&Vcb->JournalCommitError, err);
+
+    /* Interlocked RMW: plain SetLongFlag read-modify-write races the
+     * devctl read-only transitions and can lose this (or their) flag.
+     * Returns the pre-or value, i.e. logs only on the transition. */
+    {
+        LONG OldFlags = InterlockedOr((LONG *)&Vcb->Flags, VCB_READ_ONLY);
+        if (!(OldFlags & VCB_READ_ONLY)) {
+            DEBUG(DL_ERR, ("Ext4Fsd: journal aborted (err=%d), volume switched read-only\n", err));
+        }
+    }
+
+    KeSetEvent(&Vcb->KjournaldWake, 0, FALSE);
+}
+
+/*
+ * Durability truth for flush/fsync paths: STATUS_SUCCESS when the journal
+ * is absent or healthy; the recorded abort errno converted to NTSTATUS
+ * otherwise.  Callers that early-out on IsVcbReadOnly (volume flush, bulk
+ * file flush, write dispatch) must consult this instead of blindly
+ * reporting success - an aborted journal means pending metadata was
+ * dropped without its atomic commit, and fsync must not claim durable.
+ */
+NTSTATUS
+Ext2JournalAbortStatus(PEXT2_VCB Vcb)
+{
+    journal_t *journal;
+    int err;
+
+    if (!Ext2JournalAborted(Vcb))
+        return STATUS_SUCCESS;
+
+    journal = EXT4_SB(&Vcb->sb)->s_journal;
+    err = journal->j_errno ? journal->j_errno
+          : (Vcb->JournalCommitError ? Vcb->JournalCommitError : -EIO);
+    return Ext2WinntError(err);
+}
+
+/*
+ * TRUE only when a journal exists AND it is aborted.  Used by the
+ * flush-before-purge sites (cleanup, Ext2PurgeFile, no-buffering open):
+ * a volume that went read-only via journal abort still holds dirty file
+ * data, and that data must be flushed before the purge discards it -
+ * data blocks do not need the journal (Linux keeps dirty data writeback
+ * alive after errors=remount-ro).  A mount-time read-only volume cannot
+ * have dirty cache (all write paths gate on IsVcbReadOnly), so those
+ * sites keep skipping the flush there.
+ */
+BOOLEAN
+Ext2JournalAborted(PEXT2_VCB Vcb)
+{
+    journal_t *journal;
+
+    if (!Vcb)
+        return FALSE;
+
+    journal = EXT4_SB(&Vcb->sb)->s_journal;
+    return journal ? (BOOLEAN)is_journal_aborted(journal) : FALSE;
+}
+
+/*
+ * Try to commit one pending handle.
+ *
+ * Returns TRUE when the handle was committed and freed.  On FALSE the
+ * handle is either requeued (transient failure - a later kjournald /
+ * force-commit cycle retries it) or freed after a fatal failure that
+ * aborted the journal (see Ext2JournalAbortVolume); callers must not
+ * touch `pending` after a FALSE return.
+ */
 static BOOLEAN
 Ext2CommitPendingJournalHandle(
     PEXT2_VCB Vcb,
@@ -961,10 +1220,25 @@ Ext2CommitPendingJournalHandle(
     OUT int *err
 )
 {
-    NTSTATUS Status = Ext2FlushDirtyData(Vcb);
+    NTSTATUS Status;
+
+    /* Fail fast once the journal is dead: drop the handle instead of
+     * retrying forever - every commit would return -EIO, and the pinned
+     * bh references must not outlive the FIFO. */
+    if (is_journal_aborted(journal)) {
+        *err = journal->j_errno ? journal->j_errno : -EIO;
+        ext4_handle_release_buffers(pending);
+        kfree(pending);
+        Ext2FinishPendingJournalHandle(Vcb, journal);
+        Ext2JournalAbortVolume(Vcb, *err);
+        return FALSE;
+    }
+
+    Status = Ext2FlushDirtyData(Vcb);
 
     if (!NT_SUCCESS(Status)) {
-        /* data=ordered: never emit the metadata commit record first */
+        /* data=ordered: never emit the metadata commit record first.
+         * Transient (CcFlushCache failure): requeue for retry. */
         Ext2RequeueJournalHandleFront(Vcb, journal, pending);
         Ext2FinishPendingJournalHandle(Vcb, journal);
         *err = Ext2LinuxError(Status);
@@ -973,14 +1247,30 @@ Ext2CommitPendingJournalHandle(
 
     *err = journal_commit_sync(pending);
     if (*err) {
-        /*
-         * Keep the handle (and its pinned bh refs) on the pending FIFO so
-         * a later force-commit / kjournald cycle can retry.  Dropping it
-         * would leave dirty metadata without an atomic journal commit and
-         * permanently lose the only recovery record for this txn.
-         */
-        Ext2RequeueJournalHandleFront(Vcb, journal, pending);
-        Ext2FinishPendingJournalHandle(Vcb, journal);
+        if (*err == -ENOMEM) {
+            /* Transient (getblk / allocation): keep the handle queued
+             * so a later cycle can retry.  -EINVAL (tag geometry),
+             * -ENOSPC (txn does not fit), -EIO, and abort never recover
+             * by retrying — requeue would pin buffers until unmount. */
+            Ext2RequeueJournalHandleFront(Vcb, journal, pending);
+            Ext2FinishPendingJournalHandle(Vcb, journal);
+        } else {
+            /* Fatal: drop the handle and fail the volume closed.
+             * The buffers stay dirty in cache so the data still reaches
+             * disk, just not atomically (fsck territory, same as Linux
+             * after an abort). */
+            ext4_handle_release_buffers(pending);
+            kfree(pending);
+            /* Publish the abort state BEFORE dropping the active-commit
+             * count: Ext2JournalForceCommit's empty-FIFO exits treat
+             * "active==0 && queue empty" as settled, so the aborted flag
+             * and JournalCommitError must already be visible by then.
+             * jbd2_journal_abort writes the journal superblock and must
+             * run outside j_checkpoint_mutex, which we do not hold here. */
+            jbd2_journal_abort(journal, *err);
+            Ext2JournalAbortVolume(Vcb, *err);
+            Ext2FinishPendingJournalHandle(Vcb, journal);
+        }
         return FALSE;
     }
 
@@ -990,10 +1280,27 @@ Ext2CommitPendingJournalHandle(
     return TRUE;
 }
 
+/* Teardown-only: drain the pending FIFO without committing, releasing the
+ * pinned bh references and freeing the handles so nothing journal-related
+ * outlives the VCB. */
+static VOID
+Ext2DiscardPendingJournalHandles(PEXT2_VCB Vcb, journal_t *journal)
+{
+    struct ext4_handle *pending;
+
+    while ((pending = Ext2TakePendingJournalHandle(Vcb, journal)) != NULL) {
+        ext4_handle_release_buffers(pending);
+        kfree(pending);
+        Ext2FinishPendingJournalHandle(Vcb, journal);
+    }
+}
+
 /*
- * Flush and free any pending deferred journal handle on this VCB.
- * Called at explicit flush, volume purge, and VCB destroy time.
- * Must be called while the caller holds appropriate VCB locks.
+ * Flush and free any pending deferred journal handles on this VCB.
+ * Teardown-only (kjournald thread exit and VCB destroy): after a failed
+ * commit the remaining FIFO is discarded - a requeued handle must not
+ * (and at destroy time cannot) be retried, and its pinned bh references
+ * must not outlive the VCB.
  */
 void Ext2JournalFlushPending(PEXT2_VCB Vcb)
 {
@@ -1023,6 +1330,10 @@ void Ext2JournalFlushPending(PEXT2_VCB Vcb)
         KeSetEvent(&Vcb->KjournaldDone, 0, FALSE);
 
         if (!committed) {
+            /* Either the handle was dropped after a fatal abort (nothing
+             * of it remains) or requeued for a transient failure; teardown
+             * must not keep either.  Discard whatever is still queued. */
+            Ext2DiscardPendingJournalHandles(Vcb, journal);
             break;
         }
     }
@@ -1107,6 +1418,14 @@ Ext2KjournaldThread(PVOID Context)
 
             if (!committed) {
                 LARGE_INTEGER batchDue;
+
+                if (is_journal_aborted(journal)) {
+                    /* Journal is dead: every remaining handle drops fast
+                     * in Ext2CommitPendingJournalHandle - drain them now
+                     * instead of re-arming the batch timer forever and
+                     * leaving them for the 10s safety net. */
+                    continue;
+                }
 
                 if (!Vcb->BatchTimerArmed) {
                     batchDue.QuadPart = (LONGLONG)-10 * 1000 * EXT2_BATCH_DELAY_MS;
@@ -1236,11 +1555,25 @@ Ext2JournalForceCommit(PEXT2_VCB Vcb)
     if (!journal)
         return STATUS_SUCCESS;
 
-    /* Fast path: nothing to commit. */
+    /* Aborted journal: fail fast with the recorded error.  The fast path
+     * below would otherwise return STATUS_SUCCESS once kjournald has
+     * drained the FIFO - but a drain after abort dropped the pending
+     * transactions instead of committing them, and this caller's fsync
+     * must not report durability it does not have. */
+    {
+        NTSTATUS AbortStatus = Ext2JournalAbortStatus(Vcb);
+        if (!NT_SUCCESS(AbortStatus))
+            return AbortStatus;
+    }
+
+    /* Fast path: nothing to commit.  Return the abort status rather than
+     * a blind SUCCESS: a fatal commit between the abort check above and
+     * this point drains the FIFO by DROPPING handles, and this caller's
+     * fsync must not report durability for a dropped transaction. */
     mutex_lock(&journal->j_checkpoint_mutex);
     if (!Vcb->PendingJournalHandle && Vcb->JournalCommitActive == 0) {
         mutex_unlock(&journal->j_checkpoint_mutex);
-        return STATUS_SUCCESS;
+        return Ext2JournalAbortStatus(Vcb);
     }
     mutex_unlock(&journal->j_checkpoint_mutex);
 
@@ -1255,12 +1588,15 @@ Ext2JournalForceCommit(PEXT2_VCB Vcb)
         KeDelayExecutionThread(KernelMode, FALSE, &batchWait);
     }
 
-    /* Re-check after the batch window — another forcer may have drained. */
+    /* Re-check after the batch window — another forcer may have drained.
+     * Same abort caveat as the fast path: the drain may have been a fatal
+     * one (handles dropped, journal aborted) inside the batch delay, so
+     * report the abort status instead of claiming success. */
     mutex_lock(&journal->j_checkpoint_mutex);
     if (!Vcb->PendingJournalHandle && Vcb->JournalCommitActive == 0) {
         mutex_unlock(&journal->j_checkpoint_mutex);
         InterlockedDecrement(&Vcb->JournalForceWaiters);
-        return STATUS_SUCCESS;
+        return Ext2JournalAbortStatus(Vcb);
     }
     mutex_unlock(&journal->j_checkpoint_mutex);
 
@@ -1306,7 +1642,11 @@ Ext2JournalForceCommit(PEXT2_VCB Vcb)
         if (!Vcb->PendingJournalHandle && Vcb->JournalCommitActive == 0) {
             mutex_unlock(&journal->j_checkpoint_mutex);
             InterlockedDecrement(&Vcb->JournalForceWaiters);
-            return STATUS_SUCCESS;
+            /* Same TOCTOU as the pre-wait exits: a later handle in the
+             * FIFO can fail fatally after we observed JournalCommitError==0
+             * from an earlier successful cycle, emptying the queue by
+             * dropping (not committing) this caller's transaction. */
+            return Ext2JournalAbortStatus(Vcb);
         }
         mutex_unlock(&journal->j_checkpoint_mutex);
 

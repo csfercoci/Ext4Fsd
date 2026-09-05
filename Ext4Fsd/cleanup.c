@@ -293,7 +293,13 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
                     (Fcb->NonCachedOpenCount == Fcb->OpenHandleCount) &&
                     (Fcb->SectionObject.DataSectionObject != NULL)) {
 
-                if (!IsVcbReadOnly(Vcb)) {
+                if (!IsVcbReadOnly(Vcb) || Ext2JournalAborted(Vcb)) {
+                    /* Mount-time read-only cannot have dirty cache (all
+                     * write paths gate on IsVcbReadOnly); a volume that
+                     * went read-only via journal abort CAN.  Flush the
+                     * data so the purge below does not silently discard
+                     * it - data blocks do not need the journal (Linux
+                     * keeps dirty data writeback after remount-ro). */
                     RtlZeroMemory(&FlushStatus, sizeof(FlushStatus));
                     CcFlushCache(&Fcb->SectionObject, NULL, 0, &FlushStatus);
                     if (NT_SUCCESS(FlushStatus.Status)) {

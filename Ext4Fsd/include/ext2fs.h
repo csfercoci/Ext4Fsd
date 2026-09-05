@@ -189,6 +189,9 @@ typedef IO_STACK_LOCATION EXTENDED_IO_STACK_LOCATION, *PEXTENDED_IO_STACK_LOCATI
 #define max(a,b) (((a) > (b)) ? (a) : (b))
 #endif
 
+/* Bail out of a __try block on NT failure. */
+#define BAIL_ON_NT_STATUS(St)   do { if (!NT_SUCCESS(St)) { __leave; } } while (0)
+
 #ifdef _WIN2K_TARGET_
 #define InterlockedOr _InterlockedOr
 LONG
@@ -1901,6 +1904,16 @@ Ext2JournalRevokeBlock(
 
 VOID
 Ext2JournalFlushPending(
+    IN PEXT2_VCB            Vcb
+);
+
+NTSTATUS
+Ext2JournalAbortStatus(
+    IN PEXT2_VCB            Vcb
+);
+
+BOOLEAN
+Ext2JournalAborted(
     IN PEXT2_VCB            Vcb
 );
 
