@@ -235,8 +235,9 @@ Ext2FlushFiles(
         IoStatus.Status = Status;
     }
 
-    /* Clear ordered state only after the volume commit barrier succeeds. */
-    if (NT_SUCCESS(Status)) {
+    /* Clear ordered state only after every file flush and the volume commit
+     * barrier have succeeded. */
+    if (NT_SUCCESS(IoStatus.Status)) {
         ExAcquireResourceSharedLite(&Vcb->FcbLock, TRUE);
         for (ListEntry = Vcb->FcbList.Flink;
              ListEntry != &Vcb->FcbList;
@@ -379,8 +380,12 @@ Ext2Flush (IN PEXT2_IRP_CONTEXT IrpContext)
 
                 DriverStatus = IoCallDriver(Vcb->TargetDeviceObject, Irp);
 
-                Status = (DriverStatus == STATUS_INVALID_DEVICE_REQUEST) ?
-                         Status : DriverStatus;
+                /* Never overwrite a filesystem/journal flush failure with
+                 * a successful lower-device flush status. */
+                if (NT_SUCCESS(Status) &&
+                    DriverStatus != STATUS_INVALID_DEVICE_REQUEST) {
+                    Status = DriverStatus;
+                }
 
                 IrpContext->Irp = Irp = NULL;
             }

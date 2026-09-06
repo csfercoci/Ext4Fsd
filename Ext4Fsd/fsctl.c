@@ -178,11 +178,21 @@ Ext2LockVolume (IN PEXT2_IRP_CONTEXT IrpContext)
 
         VcbResourceAcquired = TRUE;
 
-        /* flush dirty data before locking the volume */
+        /* Flush dirty data before locking the volume.  Do not lock the
+         * volume or claim success if the journal barrier failed. */
         if (!IsVcbReadOnly(Vcb)) {
-            Ext2FlushFiles(IrpContext, Vcb, FALSE);
-            Ext2FlushVolume(IrpContext, Vcb, FALSE);
+            Status = Ext2FlushFiles(IrpContext, Vcb, FALSE);
+            if (NT_SUCCESS(Status))
+                Status = Ext2FlushVolume(IrpContext, Vcb, FALSE);
+            if (!NT_SUCCESS(Status))
+                __leave;
             CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
+        } else {
+            /* A journal abort also forces VCB_READ_ONLY; do not let that
+             * state hide an undurable transaction from lock callers. */
+            Status = Ext2JournalAbortStatus(Vcb);
+            if (!NT_SUCCESS(Status))
+                __leave;
         }
 
         Status = Ext2LockVcb(Vcb, IrpSp->FileObject);
@@ -2601,8 +2611,11 @@ Ext2DismountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
             __leave;
         }
 
-        Ext2FlushFiles(IrpContext, Vcb, FALSE);
-        Ext2FlushVolume(IrpContext, Vcb, FALSE);
+        Status = Ext2FlushFiles(IrpContext, Vcb, FALSE);
+        if (NT_SUCCESS(Status))
+            Status = Ext2FlushVolume(IrpContext, Vcb, FALSE);
+        if (!NT_SUCCESS(Status))
+            __leave;
         CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
 
         ExReleaseResourceLite(&Vcb->MainResource);

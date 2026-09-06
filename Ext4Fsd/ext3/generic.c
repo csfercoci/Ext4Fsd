@@ -348,6 +348,7 @@ Ext2FlushRange(IN PEXT2_VCB Vcb, LARGE_INTEGER s, LARGE_INTEGER e)
 NTSTATUS
 Ext2FlushVcb(IN PEXT2_VCB Vcb)
 {
+    NTSTATUS             Status = STATUS_SUCCESS;
     LARGE_INTEGER        s = {0}, o;
     struct ext4_sb_info *sbi = &Vcb->sbi;
     struct rb_node      *node;
@@ -377,7 +378,9 @@ Ext2FlushVcb(IN PEXT2_VCB Vcb)
      * which are safe to write home directly).
      */
     if (sbi->s_journal && !IsVcbReadOnly(Vcb)) {
-        Ext2JournalForceCommit(Vcb);
+        Status = Ext2JournalForceCommit(Vcb);
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
     __try {
@@ -433,7 +436,7 @@ Ext2FlushVcb(IN PEXT2_VCB Vcb)
     }
 
 errorout:
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 BOOLEAN
@@ -1802,7 +1805,10 @@ Again:
         if (IrpContext && IrpContext->Handle) {
             ULONG k;
             for (k = 0; k < Count; k++) {
-                Ext2JournalRevokeBlock(IrpContext, (ULONGLONG)(Block + k));
+                Status = Ext2JournalRevokeBlock(
+                    IrpContext, (ULONGLONG)(Block + k));
+                if (!NT_SUCCESS(Status))
+                    goto errorout;
             }
         }
 

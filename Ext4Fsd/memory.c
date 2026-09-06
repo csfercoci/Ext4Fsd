@@ -15,6 +15,10 @@
 
 extern PEXT2_GLOBAL Ext2Global;
 
+/* Journal teardown is also required on the post-kjournald mount-failure
+ * unwind, before that unwind releases the VCB cache map and resources. */
+static VOID Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount);
+
 /* DEFINITIONS *************************************************************/
 
 #ifdef ALLOC_PRAGMA
@@ -23,6 +27,7 @@ extern PEXT2_GLOBAL Ext2Global;
 #pragma alloc_text(PAGE, Ext2CheckBitmapConsistency)
 #pragma alloc_text(PAGE, Ext2CheckSetBlock)
 #pragma alloc_text(PAGE, Ext2InitializeVcb)
+#pragma alloc_text(PAGE, Ext2TearDownJournal)
 #pragma alloc_text(PAGE, Ext2TearDownStream)
 #pragma alloc_text(PAGE, Ext2DestroyVcb)
 #pragma alloc_text(PAGE, Ext2SyncUninitializeCacheMap)
@@ -3046,7 +3051,10 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                                 EXT4_FEATURE_INCOMPAT_RECOVER);
                     Ext2SaveSuper(IrpContext, Vcb);
                 }
-                Ext2StartKjournald(Vcb);
+                Status = Ext2StartKjournald(Vcb);
+                if (!NT_SUCCESS(Status)) {
+                    __leave;
+                }
             }
         }
 
@@ -3114,6 +3122,10 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         if (!NT_SUCCESS(Status)) {
             DEBUG(DL_ERR, ("Ext2InitializeVcb: FAILED Status=0x%x\n", Status));
 
+            /* The journal thread is started before root initialization.  It
+             * must be stopped before any VCB/cache/resource teardown. */
+            Ext2TearDownJournal(Vcb, FALSE);
+
             if (Vcb->McbTree) {
                 Ext2FreeMcb(Vcb, Vcb->McbTree);
             }
@@ -3134,10 +3146,16 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
             }
 
             if (Vcb->Volume) {
-                if (Vcb->Volume->PrivateCacheMap) {
-                    Ext2SyncUninitializeCacheMap(Vcb->Volume);
+                PFILE_OBJECT Stream = Vcb->Volume;
+
+                /* NULL the field before releasing the stream so nothing can
+                 * dereference a freed FILE_OBJECT afterwards (same pattern
+                 * as Ext2TearDownStream). */
+                Vcb->Volume = NULL;
+                if (Stream->PrivateCacheMap) {
+                    Ext2SyncUninitializeCacheMap(Stream);
                 }
-                ObDereferenceObject(Vcb->Volume);
+                ObDereferenceObject(Stream);
             }
 
             if (NotifySyncInitialized) {
@@ -3160,6 +3178,92 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
     return Status;
 }
 
+/*
+ * Tear down the per-volume journal.  MUST run while the volume stream
+ * cache map is still initialized: the NEEDS_RECOVERY superblock write
+ * (Ext2SaveSuper -> CcPreparePinWrite) pins through Vcb->Volume, and
+ * jbd2_journal_destroy's mark-empty write flushes through
+ * Vcb->SectionObject.  Both are broken after Ext2TearDownStream has
+ * uninitialized the cache map (Vcb->Volume == NULL).
+ *
+ * Ordering (Linux ext4_put_super()): stop the commit thread, flush any
+ * deferred handles, then mark the journal empty (jbd2_journal_destroy
+ * writes journal sb s_start=0) BEFORE clearing NEEDS_RECOVERY in the fs
+ * superblock.  Clearing the flag first would leave a window where a
+ * crash before the journal is marked empty skips replay of committed
+ * transactions on the next mount.
+ */
+static VOID
+Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount)
+{
+    journal_t *journal = Vcb->sbi.s_journal;
+    PEXT2_MCB  jcb;
+    BOOLEAN    aborted;
+    int        flush_err;
+    int        destroy_err;
+
+    if (!journal)
+        return;
+
+    jcb = (PEXT2_MCB)Vcb->sbi.s_journal_mcb;
+
+    /* Stop and join kjournald before draining or destroying its journal. */
+    Ext2StopKjournald(Vcb);
+
+    /* The teardown owner performs the only final FIFO drain, so failures
+     * cannot be hidden by a worker-side drain that already discarded it. */
+    flush_err = Ext2JournalFlushPending(Vcb);
+    if (flush_err && !is_journal_aborted(journal)) {
+        /* A requeued handle is about to be discarded; never mark this
+         * journal clean or let a later mount skip recovery. */
+        __jbd2_journal_abort_hard(journal);
+    }
+
+    aborted = (BOOLEAN)is_journal_aborted(journal);
+
+    /* Mark the journal empty before clearing NEEDS_RECOVERY. */
+    Vcb->sbi.s_journal = NULL;
+    Vcb->sbi.s_journal_mcb = NULL;
+
+    journal->j_inode = NULL;
+    destroy_err = jbd2_journal_destroy(journal);
+
+    if (jcb)
+        Ext2FreeMcb(Vcb, jcb);
+
+    /* Only a clean, fully successful teardown may clear NEEDS_RECOVERY. */
+    if (CleanUnmount && !flush_err && !destroy_err && !aborted &&
+        ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
+        LARGE_INTEGER SbOffset;
+        IO_STATUS_BLOCK SbIoStatus;
+
+        SbOffset.QuadPart = SUPER_BLOCK_OFFSET; /* 0x400 */
+        ClearLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                      EXT4_FEATURE_INCOMPAT_RECOVER);
+        if (!Ext2SaveSuper(NULL, Vcb)) {
+            SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                        EXT4_FEATURE_INCOMPAT_RECOVER);
+        } else {
+            /* Flush the fs superblock so the cleared flag is durable. */
+            RtlZeroMemory(&SbIoStatus, sizeof(SbIoStatus));
+            CcFlushCache(&Vcb->SectionObject, &SbOffset,
+                         sizeof(EXT2_SUPER_BLOCK), &SbIoStatus);
+            if (!NT_SUCCESS(SbIoStatus.Status)) {
+                /* The clear may have reached the cache but not disk.  Put
+                 * the recovery bit back into the same cached superblock and
+                 * retry its persistence before the stream is torn down. */
+                SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                            EXT4_FEATURE_INCOMPAT_RECOVER);
+                if (Ext2SaveSuper(NULL, Vcb)) {
+                    RtlZeroMemory(&SbIoStatus, sizeof(SbIoStatus));
+                    CcFlushCache(&Vcb->SectionObject, &SbOffset,
+                                 sizeof(EXT2_SUPER_BLOCK), &SbIoStatus);
+                }
+            }
+        }
+    }
+}
+
 VOID
 Ext2TearDownStream(IN PEXT2_VCB Vcb)
 {
@@ -3169,6 +3273,13 @@ Ext2TearDownStream(IN PEXT2_VCB Vcb)
     ASSERT(Vcb != NULL);
     ASSERT((Vcb->Identifier.Type == EXT2VCB) &&
            (Vcb->Identifier.Size == sizeof(EXT2_VCB)));
+
+    /*
+     * Journal teardown (which writes the fs superblock and the journal
+     * superblock through the volume cache) must run BEFORE the cache map
+     * is uninitialized below.
+     */
+    Ext2TearDownJournal(Vcb, TRUE);
 
     if (Stream) {
 
@@ -3207,53 +3318,13 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
 
     Ext2CleanupAllMcbs(Vcb);
 
-    if (Vcb->sbi.s_journal) {
-        journal_t *journal = Vcb->sbi.s_journal;
-        PEXT2_MCB  jcb = (PEXT2_MCB)Vcb->sbi.s_journal_mcb;
-
-        /* Stop kjournald before flushing */
-        Ext2StopKjournald(Vcb);
-
-        /* Commit any deferred pending journal before tearing down. */
-        Ext2JournalFlushPending(Vcb);
-
-        /*
-         * Clean unmount: clear NEEDS_RECOVERY so next mount skips
-         * replay.  Matches Linux ext4_put_super().  Leave the flag
-         * set if the journal was aborted — next mount must replay
-         * (or at least refuse a dirty-RO mount).
-         */
-        if (!is_journal_aborted(journal) &&
-            ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
-            LARGE_INTEGER SbOffset;
-            SbOffset.QuadPart = SUPER_BLOCK_OFFSET; /* 0x400 */
-            ClearLongFlag(Vcb->SuperBlock->s_feature_incompat,
-                          EXT4_FEATURE_INCOMPAT_RECOVER);
-            Ext2SaveSuper(NULL, Vcb);
-            /*
-             * Flush the fs superblock to disk immediately so the cleared
-             * NEEDS_RECOVERY flag is durable before we mark the journal
-             * empty (jbd2_journal_destroy below writes journal sb).
-             * Without this explicit flush, the lazy writer or a post-unmount
-             * CcFlushCache in Ext2TearDownStream might reorder the fs-sb
-             * write after the journal-sb write, leaving NEEDS_RECOVERY
-             * stale on disk.
-             */
-            CcFlushCache(&Vcb->SectionObject,
-                         &SbOffset,
-                         sizeof(EXT2_SUPER_BLOCK),
-                         NULL);
-        }
-
-        Vcb->sbi.s_journal = NULL;
-        Vcb->sbi.s_journal_mcb = NULL;
-
-        journal->j_inode = NULL;
-        jbd2_journal_destroy(journal);
-
-        if (jcb)
-            Ext2FreeMcb(Vcb, jcb);
-    }
+    /*
+     * Journal teardown now runs in Ext2TearDownStream (called above) while
+     * the volume cache map is still initialized, so Ext2SaveSuper and
+     * jbd2_journal_destroy can write through the cache.  By the time we
+     * reach this point the journal has already been torn down.
+     */
+    ASSERT(Vcb->sbi.s_journal == NULL);
 
     Ext2DropBH(Vcb);
 

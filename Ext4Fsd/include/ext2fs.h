@@ -1896,13 +1896,13 @@ Ext2JournalNestedStart(
     IN ULONG                Blocks
 );
 
-VOID
+NTSTATUS
 Ext2JournalRevokeBlock(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN ULONGLONG            BlockNr
 );
 
-VOID
+int
 Ext2JournalFlushPending(
     IN PEXT2_VCB            Vcb
 );

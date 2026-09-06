@@ -164,8 +164,11 @@ Ext2PnpQueryRemove (
         VcbAcquired = ExAcquireResourceExclusiveLite(
                           &Vcb->MainResource, TRUE );
 
-        Ext2FlushFiles(IrpContext, Vcb, FALSE);
-        Ext2FlushVolume(IrpContext, Vcb, FALSE);
+        Status = Ext2FlushFiles(IrpContext, Vcb, FALSE);
+        if (NT_SUCCESS(Status))
+            Status = Ext2FlushVolume(IrpContext, Vcb, FALSE);
+        if (!NT_SUCCESS(Status))
+            __leave;
         CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
 
         DEBUG(DL_PNP, ("Ext2PnpQueryRemove: Ext2LockVcb: Vcb=%xh FileObject=%xh ...\n",

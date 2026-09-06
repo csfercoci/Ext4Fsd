@@ -291,17 +291,20 @@ Ext2JournalNestedStart(
  * The revoke prevents log replay from overwriting the block with
  * stale metadata after it is freed and reused.
  */
-VOID
+NTSTATUS
 Ext2JournalRevokeBlock(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN ULONGLONG            BlockNr
 )
 {
-    if (!IrpContext || !IrpContext->Handle)
-        return;
+    int err;
 
-    (void)ext4_journal_revoke_block((handle_t *)IrpContext->Handle,
+    if (!IrpContext || !IrpContext->Handle)
+        return STATUS_SUCCESS;
+
+    err = ext4_journal_revoke_block((handle_t *)IrpContext->Handle,
                                     (ext4_fsblk_t)BlockNr);
+    return err ? Ext2WinntError(err) : STATUS_SUCCESS;
 }
 
 /* ============================================================

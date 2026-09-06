@@ -1602,29 +1602,19 @@ extern int jbd_blocks_per_page(struct inode *inode);
 
 
 __u32 crc32c(__u32 crc, const __u8 *data, unsigned int length);
+/* Forward declaration — defined in ext4_csum.c, SEH-protected against stale
+ * buffer pointers (see ext4_chksum commentary for the BugCheck 0x50 story). */
+struct ext4_sb_info;
+__u32 ext4_chksum(struct ext4_sb_info *sbi, __u32 crc,
+                  const void *buffer, unsigned int length);
+
 static inline u32 jbd2_chksum(journal_t *journal, u32 crc,
 			      const void *address, unsigned int length)
 {
-#if 0
-	struct {
-		struct shash_desc shash;
-		char ctx[JBD_MAX_CHECKSUM_SIZE];
-	} desc;
-	int err;
-
-	BUG_ON(crypto_shash_descsize(journal->j_chksum_driver) >
-		JBD_MAX_CHECKSUM_SIZE);
-
-	desc.shash.tfm = journal->j_chksum_driver;
-	desc.shash.flags = 0;
-	*(u32 *)desc.ctx = crc;
-
-	err = crypto_shash_update(&desc.shash, address, length);
-	BUG_ON(err);
-
-	return *(u32 *)desc.ctx;
-#endif
-    return crc32c(crc, address, length);
+    /* Route through ext4_chksum(NULL, …) which wraps crc32c in __try/__except
+     * so a stale b_data pointer produces a checksum mismatch rather than
+     * BugCheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). */
+    return ext4_chksum(NULL, crc, address, length);
 }
 
 

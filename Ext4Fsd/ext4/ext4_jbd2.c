@@ -61,6 +61,20 @@ static int ext4_handle_has_revoke(struct ext4_handle *eh, __u64 blocknr)
     return 0;
 }
 
+static void ext4_handle_cancel_revoke(struct ext4_handle *eh, __u64 blocknr)
+{
+    int i = 0;
+
+    while (i < eh->nrevoked) {
+        if (eh->revoked[i] == blocknr) {
+            eh->nrevoked--;
+            eh->revoked[i] = eh->revoked[eh->nrevoked];
+        } else {
+            i++;
+        }
+    }
+}
+
 static int journal_wait_for_writes(struct buffer_head **bufs, int nbufs)
 {
     int i;
@@ -700,6 +714,21 @@ static void ext4_handle_release_buffers(struct ext4_handle *eh)
     eh->nbuffers = 0;
 }
 
+static VOID Ext2JournalAbortVolume(PEXT2_VCB Vcb, int err);
+
+static void ext4_abort_overflow_volume(struct ext4_handle *eh, int err)
+{
+    PEXT2_VCB Vcb;
+
+    if (!eh || !eh->sb || !eh->sb->s_bdev)
+        return;
+
+    Vcb = (PEXT2_VCB)eh->sb->s_bdev->bd_priv;
+    if (Vcb && Vcb->Identifier.Type == EXT2VCB &&
+        Vcb->Identifier.Size == sizeof(EXT2_VCB))
+        Ext2JournalAbortVolume(Vcb, err);
+}
+
 /* ==================== Public API ==================== */
 
 static NTSTATUS Ext2FlushDirtyData(PEXT2_VCB Vcb);
@@ -811,6 +840,16 @@ int __ext4_journal_stop(const char *where, unsigned int line, void *icb, handle_
             (tail->nbuffers + eh->nbuffers) <= MAX_HANDLE_BUFFERS &&
             (tail->nrevoked + eh->nrevoked) <= MAX_HANDLE_REVOKES) {
 
+            /* A buffer dirtied by this later handle cancels a revoke for
+             * the same block already present in the tail transaction.  The
+             * old code only filtered incoming revokes; it left an existing
+             * tail revoke to shadow this same-TID descriptor during recovery.
+             * Do this before duplicate buffers may be put and freed. */
+            for (i = 0; i < eh->nbuffers; i++) {
+                ext4_handle_cancel_revoke(tail,
+                                          (__u64)eh->buffers[i]->b_blocknr);
+            }
+
             /* Merge buffers (deduplicated).  Each eh buffer carries one
              * get_bh reference: transfer it to tail for non-duplicates,
              * release it for duplicates (tail already holds a ref). */
@@ -879,7 +918,8 @@ int __ext4_journal_stop(const char *where, unsigned int line, void *icb, handle_
         return 0;
     }
 
-    /* No VCB context -- commit immediately (safety fallback). */
+    /* No VCB context — this exceptional fallback has no FIFO to overtake.
+     * Normal callers always provide the VCB and use kjournald. */
     {
         int err = journal_commit_sync(eh);
         ext4_handle_release_buffers(eh);
@@ -931,6 +971,10 @@ int __ext4_handle_dirty_metadata(const char *where, unsigned int line,
 
     eh = to_eh(handle);
 
+    /* Re-dirtying a block also cancels an earlier revoke even when this
+     * buffer was already tracked; do this before the dedup early return. */
+    ext4_handle_cancel_revoke(eh, (__u64)bh->b_blocknr);
+
     /* Deduplicate: check if already tracked */
     for (i = 0; i < eh->nbuffers; i++) {
         if (eh->buffers[i] == bh) {
@@ -939,61 +983,16 @@ int __ext4_handle_dirty_metadata(const char *where, unsigned int line,
         }
     }
 
-    /*
-     * Cancel-revoke: if this block was previously freed (and thus revoked)
-     * in the same transaction, remove it from the revoke list.  Without
-     * this, a "free block then re-allocate as metadata" sequence within
-     * one transaction would cause recovery to skip replaying the new
-     * content (the revoke record shadows the new write), leaving the old
-     * block content on disk while the rest of the transaction is replayed
-     * -- a partial transaction -> corruption.
-     *
-     * Linux equivalent: jbd2_journal_forget() / journal_cancel_revoke()
-     * when a buffer is re-attached to the running transaction.
-     */
-    for (i = 0; i < eh->nrevoked; i++) {
-        if (eh->revoked[i] == (__u64)bh->b_blocknr) {
-            /* Compact: move the last revoke entry into this slot. */
-            eh->nrevoked--;
-            eh->revoked[i] = eh->revoked[eh->nrevoked];
-            break;
-        }
-    }
+    /* The cancel-revoke was performed before deduplication above. */
 
     if (eh->nbuffers >= MAX_HANDLE_BUFFERS) {
-        /*
-         * Handle is full.  Instead of failing (-ENOSPC, which is fatal
-         * and aborts the journal), commit the current handle synchronously
-         * and continue with a fresh buffer list.  This is the port's
-         * equivalent of Linux jbd2_journal_extend() / restart().
-         *
-         * journal_commit_sync takes j_checkpoint_mutex internally (line
-         * 275) and releases it at the end.  The handle's buffers are
-         * pinned (get_bh above), so they survive the commit.  After
-         * journal_commit_sync returns, we release the buffers and clear
-         * the list for reuse.
-         */
-        struct ext4_handle *eh_full = eh;
-        int cerr;
-
-        cerr = journal_commit_sync(eh_full);
-
-        if (cerr) {
-            printk(KERN_ERR "Ext4Fsd: handle commit on overflow failed: %d\n", cerr);
-            return cerr;
-        }
-
-        /*
-         * Commit succeeded.  Release the pinned buffer references and
-         * clear the handle's buffer list so the caller can continue
-         * dirtying more metadata in the same handle.
-         */
-        for (i = 0; i < eh_full->nbuffers; i++) {
-            if (eh_full->buffers[i])
-                put_bh(eh_full->buffers[i]);
-        }
-        eh_full->nbuffers = 0;
-        eh_full->nrevoked = 0;
+        /* Refuse an over-large transaction rather than committing part of
+         * it inline.  Inline commit bypasses data=ordered and can invert
+         * transaction order relative to older FIFO entries. */
+        printk(KERN_ERR "Ext4Fsd: handle buffer limit exceeded\n");
+        jbd2_journal_abort(eh->journal, -ENOSPC);
+        ext4_abort_overflow_volume(eh, -ENOSPC);
+        return -ENOSPC;
     }
 
     /* Pin the buffer: deferred/pending handles outlive the caller's own
@@ -1017,7 +1016,6 @@ int __ext4_handle_dirty_super(const char *where, unsigned int line,
 int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
 {
     struct ext4_handle *eh;
-    int i;
 
     if (!ext4_handle_valid(handle))
         return 0;
@@ -1029,25 +1027,12 @@ int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
     }
 
     if (eh->nrevoked >= MAX_HANDLE_REVOKES) {
-        /*
-         * Revoke list is full.  Commit the current handle synchronously
-         * and continue with a fresh revoke list (same as buffer overflow).
-         */
-        struct ext4_handle *eh_full = eh;
-        int cerr;
-
-        cerr = journal_commit_sync(eh_full);
-        if (cerr) {
-            printk(KERN_ERR "Ext4Fsd: handle commit on revoke overflow failed: %d\n", cerr);
-            return cerr;
-        }
-
-        for (i = 0; i < eh_full->nbuffers; i++) {
-            if (eh_full->buffers[i])
-                put_bh(eh_full->buffers[i]);
-        }
-        eh_full->nbuffers = 0;
-        eh_full->nrevoked = 0;
+        /* Refuse an over-large transaction rather than committing part of
+         * it inline; a partial revoke transaction would be unsafe. */
+        printk(KERN_ERR "Ext4Fsd: handle revoke limit exceeded\n");
+        jbd2_journal_abort(eh->journal, -ENOSPC);
+        ext4_abort_overflow_volume(eh, -ENOSPC);
+        return -ENOSPC;
     }
 
     eh->revoked[eh->nrevoked++] = (__u64)blocknr;
@@ -1413,22 +1398,22 @@ Ext2DiscardPendingJournalHandles(PEXT2_VCB Vcb, journal_t *journal)
 
 /*
  * Flush and free any pending deferred journal handles on this VCB.
- * Teardown-only (kjournald thread exit and VCB destroy): after a failed
- * commit the remaining FIFO is discarded - a requeued handle must not
- * (and at destroy time cannot) be retried, and its pinned bh references
- * must not outlive the VCB.
+ * Teardown-only: called by the VCB teardown owner after kjournald has
+ * stopped.  After a failed commit the remaining FIFO is discarded — a
+ * requeued handle must not be retried after its VCB is being released.
  */
-void Ext2JournalFlushPending(PEXT2_VCB Vcb)
+int
+Ext2JournalFlushPending(PEXT2_VCB Vcb)
 {
     struct ext4_handle *pending;
     journal_t *journal;
 
     if (!Vcb)
-        return;
+        return 0;
 
     journal = EXT4_SB(&Vcb->sb)->s_journal;
     if (!journal)
-        return;
+        return 0;
 
     while ((pending = Ext2TakePendingJournalHandle(Vcb, journal)) != NULL) {
         int err;
@@ -1446,13 +1431,15 @@ void Ext2JournalFlushPending(PEXT2_VCB Vcb)
         KeSetEvent(&Vcb->KjournaldDone, 0, FALSE);
 
         if (!committed) {
-            /* Either the handle was dropped after a fatal abort (nothing
-             * of it remains) or requeued for a transient failure; teardown
-             * must not keep either.  Discard whatever is still queued. */
+            /* The final teardown drain cannot retain a requeued handle:
+             * its pinned bh references would outlive the VCB.  Discard the
+             * remaining FIFO and make the caller preserve recovery state. */
             Ext2DiscardPendingJournalHandles(Vcb, journal);
-            break;
+            return err ? err : -EIO;
         }
     }
+
+    return 0;
 }
 
 /*
@@ -1535,6 +1522,9 @@ Ext2KjournaldThread(PVOID Context)
             if (!committed) {
                 LARGE_INTEGER batchDue;
 
+                if (Vcb->KjournaldStop)
+                    break;
+
                 if (is_journal_aborted(journal)) {
                     /* Journal is dead: every remaining handle drops fast
                      * in Ext2CommitPendingJournalHandle - drain them now
@@ -1552,9 +1542,9 @@ Ext2KjournaldThread(PVOID Context)
         }
     }
 
-    /* Final flush on shutdown */
-    Ext2JournalFlushPending(Vcb);
-
+    /* Ext2TearDownJournal drains the FIFO after joining this thread so
+     * any final-drain failure is observed before NEEDS_RECOVERY can be
+     * cleared. */
     KeSetEvent(&Vcb->KjournaldDone, 0, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1593,8 +1583,18 @@ Ext2StartKjournald(PEXT2_VCB Vcb)
         return status;
     }
 
-    ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, NULL, KernelMode,
-                              (PVOID *)&Vcb->KjournaldThread, NULL);
+    status = ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+                                       (PVOID *)&Vcb->KjournaldThread, NULL);
+    if (!NT_SUCCESS(status)) {
+        /* The worker is live but would otherwise be untracked.  Signal it
+         * and wait on the still-open handle before returning to the caller,
+         * so mount-failure cleanup cannot free its VCB underneath it. */
+        Vcb->KjournaldStop = TRUE;
+        KeSetEvent(&Vcb->KjournaldWake, 0, FALSE);
+        ZwWaitForSingleObject(handle, FALSE, NULL);
+        ZwClose(handle);
+        return status;
+    }
     ZwClose(handle);
 
     /* Wait for thread to enter its loop (up to 2s) */
@@ -1609,24 +1609,30 @@ Ext2StartKjournald(PEXT2_VCB Vcb)
 VOID
 Ext2StopKjournald(PEXT2_VCB Vcb)
 {
-    LARGE_INTEGER timeout;
-
     if (!Vcb->KjournaldThread)
         return;
 
-    /* Cancel any pending batch timer.  KeCancelTimer does not wait for an
-     * already-queued/running DPC, and Ext2BatchDpc dereferences the Vcb --
-     * flush DPCs so none can touch the Vcb after teardown proceeds. */
-    KeCancelTimer(&Vcb->BatchTimer);
-    KeFlushQueuedDpcs();
-    Vcb->BatchTimerArmed = FALSE;
-
+    /* Stop first.  A worker that is already committing may rearm the batch
+     * timer on a transient failure, so cancellation before the join is not
+     * sufficient. */
     Vcb->KjournaldStop = TRUE;
     KeSetEvent(&Vcb->KjournaldWake, 0, FALSE);
 
-    /* Wait up to 15s for thread to exit */
-    timeout.QuadPart = (LONGLONG)-10 * 1000 * 1000 * 15;
-    KeWaitForSingleObject(Vcb->KjournaldThread, Executive, KernelMode, FALSE, &timeout);
+    /*
+     * Wait for the commit thread to terminate.  Wait indefinitely (Linux
+     * kthread_stop semantics): the thread always exits once KjournaldStop
+     * is set and KjournaldWake is signalled, unless it is blocked in a
+     * synchronous commit on a hung disk.  A bounded wait here would return
+     * on timeout and then free the VCB/journal while the thread still
+     * dereferences Vcb as its context -- a use-after-free / BSOD.
+     */
+    KeWaitForSingleObject(Vcb->KjournaldThread, Executive, KernelMode, FALSE, NULL);
+
+    /* The worker can no longer rearm the timer after the join.  Cancel and
+     * drain both queued and running DPCs before the VCB is released. */
+    KeCancelTimer(&Vcb->BatchTimer);
+    KeFlushQueuedDpcs();
+    InterlockedExchange(&Vcb->BatchTimerArmed, 0);
 
     ObDereferenceObject(Vcb->KjournaldThread);
     Vcb->KjournaldThread = NULL;

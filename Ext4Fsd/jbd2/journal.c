@@ -538,9 +538,9 @@ int jbd2_log_start_commit(journal_t *journal, tid_t tid)
 {
 	int ret;
 
-	//write_lock(&journal->j_state_lock);
+	write_lock(&journal->j_state_lock);
 	ret = __jbd2_log_start_commit(journal, tid);
-	//write_unlock(&journal->j_state_lock);
+	write_unlock(&journal->j_state_lock);
 	return ret;
 }
 #if 0
@@ -1153,7 +1153,7 @@ static journal_t *journal_init_common(struct block_device *bdev,
 	mutex_init(&journal->j_checkpoint_mutex);
 	spin_lock_init(&journal->j_revoke_lock);
 	spin_lock_init(&journal->j_list_lock);
-	//rwlock_init(&journal->j_state_lock);
+	rwlock_init(&journal->j_state_lock);
 
 	journal->j_commit_interval = (HZ * JBD2_DEFAULT_MAX_COMMIT_AGE);
 	journal->j_min_batch_time = 0;
@@ -1363,7 +1363,8 @@ static int journal_reset(journal_t *journal)
 	return 0/*jbd2_journal_start_thread(journal)*/;
 }
 
-static int jbd2_write_superblock(journal_t *journal, int write_flags)
+static int jbd2_write_superblock(journal_t *journal, int write_flags,
+                                 int abort_on_error)
 {
 	struct buffer_head *bh = journal->j_sb_buffer;
 	journal_superblock_t *sb = journal->j_superblock;
@@ -1403,7 +1404,8 @@ static int jbd2_write_superblock(journal_t *journal, int write_flags)
 		printk(KERN_ERR "JBD2: Error %d detected when updating "
 		       "journal superblock for %s.\n", ret,
 		       journal->j_devname);
-		jbd2_journal_abort(journal, ret);
+		if (abort_on_error)
+			jbd2_journal_abort(journal, ret);
 	}
 
 	return ret;
@@ -1435,15 +1437,15 @@ int jbd2_journal_update_sb_log_tail(journal_t *journal, tid_t tail_tid,
 	sb->s_sequence = cpu_to_be32(tail_tid);
 	sb->s_start    = cpu_to_be32(tail_block);
 
-	ret = jbd2_write_superblock(journal, write_op);
+	ret = jbd2_write_superblock(journal, write_op, TRUE);
 	if (ret)
 		goto out;
 
 	/* Log is no longer empty */
-	//write_lock(&journal->j_state_lock);
+	write_lock(&journal->j_state_lock);
 	//WARN_ON(!sb->s_sequence);
 	journal->j_flags &= ~JBD2_FLUSHED;
-	//write_unlock(&journal->j_state_lock);
+	write_unlock(&journal->j_state_lock);
 
 out:
 	return ret;
@@ -1457,33 +1459,49 @@ out:
  * Update a journal's dynamic superblock fields to show that journal is empty.
  * Write updated superblock to disk waiting for IO to complete.
  */
-static void jbd2_mark_journal_empty(journal_t *journal, int write_op)
+static int jbd2_mark_journal_empty(journal_t *journal, int write_op)
 {
 	journal_superblock_t *sb = journal->j_superblock;
+	__be32 old_sequence;
+	__be32 old_start;
+	int err;
 
     //DbgPrint("jbd2_mark_journal_empty: begin\n");
 
 	//BUG_ON(!mutex_is_locked(&journal->j_checkpoint_mutex));
-	//read_lock(&journal->j_state_lock);
+	write_lock(&journal->j_state_lock);
 	/* Is it already empty? */
 	if (sb->s_start == 0) {
-		//read_unlock(&journal->j_state_lock);
-		return;
+		write_unlock(&journal->j_state_lock);
+		return 0;
 	}
 	jbd_debug(1, "JBD2: Marking journal as empty (seq %d)\n",
 		  journal->j_tail_sequence);
 
+	old_sequence = sb->s_sequence;
+	old_start = sb->s_start;
 	sb->s_sequence = cpu_to_be32(journal->j_tail_sequence);
 	sb->s_start    = cpu_to_be32(0);
-	//read_unlock(&journal->j_state_lock);
+	write_unlock(&journal->j_state_lock);
 
-	jbd2_write_superblock(journal, write_op);
+	err = jbd2_write_superblock(journal, write_op, FALSE);
+	if (err) {
+		/* Do not let abort's errno write persist the staged s_start=0
+		 * image after the mark-empty write failed. */
+		write_lock(&journal->j_state_lock);
+		sb->s_sequence = old_sequence;
+		sb->s_start = old_start;
+		write_unlock(&journal->j_state_lock);
+		jbd2_journal_abort(journal, err);
+		return err;
+	}
 
 	/* Log is no longer empty */
 	//write_lock(&journal->j_state_lock);
 	journal->j_flags |= JBD2_FLUSHED;
 	//write_unlock(&journal->j_state_lock);
     //DbgPrint("jbd2_mark_journal_empty: end\n");
+	return 0;
 }
 
 /**
@@ -1506,7 +1524,7 @@ void jbd2_journal_update_sb_errno(journal_t *journal)
 	jbd_debug(1, "JBD2: updating superblock error (errno %d)\n", errcode);
 	sb->s_errno    = cpu_to_be32(errcode);
 
-	jbd2_write_superblock(journal, 0/*REQ_SYNC | REQ_FUA*/);
+	jbd2_write_superblock(journal, 0/*REQ_SYNC | REQ_FUA*/, TRUE);
 }
 EXPORT_SYMBOL(jbd2_journal_update_sb_errno);
 
@@ -1776,7 +1794,7 @@ int jbd2_journal_destroy(journal_t *journal)
 				++journal->j_transaction_sequence;
 			//write_unlock(&journal->j_state_lock);
 
-			jbd2_mark_journal_empty(journal,
+			err = jbd2_mark_journal_empty(journal,
 					0/*REQ_SYNC | REQ_PREFLUSH | REQ_FUA*/);
 			//mutex_unlock(&journal->j_checkpoint_mutex);
 		} else
@@ -2086,10 +2104,15 @@ int jbd2_journal_wipe(journal_t *journal, int write)
 
 	err = jbd2_journal_skip_recovery(journal);
 	if (write) {
+		int mark_err;
+
 		/* Lock to make assertions happy... */
 		mutex_lock(&journal->j_checkpoint_mutex);
-		jbd2_mark_journal_empty(journal, 0/*REQ_SYNC | REQ_FUA*/);
+		mark_err = jbd2_mark_journal_empty(journal,
+						   0/*REQ_SYNC | REQ_FUA*/);
 		mutex_unlock(&journal->j_checkpoint_mutex);
+		if (!err)
+			err = mark_err;
 	}
 
  no_recovery:

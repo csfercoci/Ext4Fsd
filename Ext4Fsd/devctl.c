@@ -487,8 +487,13 @@ Ext2ProcessVolumeProperty(
 
             if (Property->bReadonly) {
                 if (IsFlagOn(Vcb->Flags, VCB_INITIALIZED)) {
-                    Ext2FlushFiles(NULL, Vcb, FALSE);
-                    Ext2FlushVolume(NULL, Vcb, FALSE);
+                    Status = Ext2FlushFiles(NULL, Vcb, FALSE);
+                    if (NT_SUCCESS(Status))
+                        Status = Ext2FlushVolume(NULL, Vcb, FALSE);
+                    if (!NT_SUCCESS(Status)) {
+                        SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
+                        __leave;
+                    }
                     CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
                 }
                 SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
@@ -512,8 +517,11 @@ Ext2ProcessVolumeProperty(
                              * not started (initial mount went RO).  Without
                              * this, ext4_journal_stop defers handles into
                              * the FIFO but nothing ever commits them. */
-                            if (Vcb->sbi.s_journal && !Vcb->KjournaldThread)
-                                Ext2StartKjournald(Vcb);
+                            if (Vcb->sbi.s_journal && !Vcb->KjournaldThread) {
+                                Status = Ext2StartKjournald(Vcb);
+                                 if (!NT_SUCCESS(Status))
+                                     SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
+                             }
                         }
                     } else {
                         ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
@@ -534,8 +542,11 @@ Ext2ProcessVolumeProperty(
                         ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
                         /* Start kjournald if not already running (see
                          * ext4 comment above). */
-                        if (Vcb->sbi.s_journal && !Vcb->KjournaldThread)
-                            Ext2StartKjournald(Vcb);
+                        if (Vcb->sbi.s_journal && !Vcb->KjournaldThread) {
+                            Status = Ext2StartKjournald(Vcb);
+                                 if (!NT_SUCCESS(Status))
+                                     SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
+                             }
                     }
                 } else {
                     ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
