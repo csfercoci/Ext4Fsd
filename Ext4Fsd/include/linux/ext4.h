@@ -17,40 +17,35 @@
 #ifndef _EXT4_H
 #define _EXT4_H
 
-//
-// Use 1 byte packing of on-disk structures
-//
-#include <pshpack1.h>
-
+/*
+ * Include / pack order (MSVC). Do not reorder.
+ *
+ * 1. In-memory headers FIRST, default alignment:
+ *    types.h, jbd2.h, rbtree.h, ext4_jbd2.h, ext4_ext.h
+ *    jbd2.h defines journal_s with FAST_MUTEX. jbd2/*.c includes it without
+ *    pack(1). Packing them here shifts j_checkpoint_mutex by 4 bytes
+ *    (0x17C vs 0x180) and ExReleaseFastMutex AVs (bugcheck 1000007E).
+ *    Never include jbd2.h / module.h / journal-head.h / fs.h under pack(1).
+ *
+ * 2. pshpack1 — on-disk ext4 structs in this file (inode, dirent, super, mmp).
+ *    ext4_xattr.h / ext4_ext.h use their own pack(push, 1) around disk structs.
+ *
+ * 3. poppack at end of this file.
+ *
+ * __attribute__((packed)) is a no-op (types.h). On-disk layout must use
+ * pshpack1 / pack(push, 1), not GNU attributes.
+ */
 #include <linux/types.h>
-//#include <linux/blkdev.h>
-//#include <linux/magic.h>
 #include <linux/jbd2.h>
-//#include <linux/quota.h>
-//#include <linux/rwsem.h>
 #include <linux/rbtree.h>
-//#include <linux/seqlock.h>
-//#include <linux/mutex.h>
-//#include <linux/timer.h>
-//#include <linux/version.h>
-//#include <linux/wait.h>
-//#include <linux/sched/signal.h>
-//#include <linux/blockgroup_lock.h>
-//#include <linux/percpu_counter.h>
-//#include <linux/ratelimit.h>
-//#include <crypto/hash.h>
-//#include <linux/falloc.h>
-//#include <linux/percpu-rwsem.h>
-#ifdef __KERNEL__
-//#include <linux/compat.h>
-#endif
-//typedef struct handle_s handle_t;
 typedef unsigned long long ext4_fsblk_t;
 #include <linux/ext4_jbd2.h>
 typedef unsigned __int16 uint16_t;
 typedef unsigned __int32 uint32_t;
 typedef unsigned __int64 uint64_t;
 #include <linux/ext4_ext.h>
+
+#include <pshpack1.h>
 
 //#include <linux/fscrypt.h>
 
@@ -3413,9 +3408,7 @@ int ext4_xattr_block_csum_verify(struct inode *inode,
 void ext4_xattr_block_csum_set(struct inode *inode,
 				      struct buffer_head *bh);
 
-//
-// Use default packing of structures
-//
+/* Restore default alignment after on-disk ext4 structs. */
 #include <poppack.h>
 
 #endif	/* _EXT4_H */

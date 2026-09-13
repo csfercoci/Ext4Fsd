@@ -16,6 +16,13 @@
 #ifndef _LINUX_JBD2_H
 #define _LINUX_JBD2_H
 
+/*
+ * In-memory. Never include this header while pack(1) is active.
+ * journal_s embeds FAST_MUTEX; packing it desyncs offsets vs jbd2/*.c
+ * (j_checkpoint_mutex 0x17C vs 0x180) and ExReleaseFastMutex AVs.
+ * ext4.h must include this file before pshpack1.h.
+ */
+
 /* Allow this file to be included directly into e2fsprogs */
 #include <linux/bit_spinlock.h>
 #include <linux/module.h>

@@ -448,7 +448,9 @@ static inline int need_resched() {
 #define might_sleep()  do {} while(0)
 
 //
-// mutex
+// mutex — never define/include under pack(1). FAST_MUTEX must keep native
+// alignment. Packed journal_s shifted j_checkpoint_mutex 4 bytes and AVd
+// in ExReleaseFastMutex (see ext4.h include order).
 //
 
 typedef struct mutex {

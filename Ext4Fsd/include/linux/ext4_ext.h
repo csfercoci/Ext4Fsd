@@ -2,6 +2,12 @@
 #define _LINUX_EXT4_EXT
 
 /*
+ * On-disk extent structs only. __attribute__((packed)) is a no-op (types.h).
+ * Do not wrap ext4_ext_path (in-memory, pointers) in this pack region.
+ */
+#pragma pack(push, 1)
+
+/*
  * This is the extent tail on-disk structure.
  * All other extent structures are 12 bytes long.  It turns out that
  * block_size % 12 >= 4 for at least all powers of 2 greater than 512, which
@@ -46,6 +52,7 @@ typedef struct ext4_extent_header {
     uint32_t  eh_generation;  /* generation of the tree */
 }__attribute__ ((__packed__)) EXT4_EXTENT_HEADER;
 
+#pragma pack(pop)
 
 #define EXT4_EXT_MAGIC          0xf30a
 #define get_ext4_header(i)      ((struct ext4_extent_header *) (i)->i_block)

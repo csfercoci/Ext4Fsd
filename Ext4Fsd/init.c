@@ -644,6 +644,7 @@ DriverEntry (
     /* initializing */
     Ext2Global->DiskdevObject  = DiskdevObject;
     Ext2Global->CdromdevObject = CdromdevObject;
+    Ext2Global->DriverObject   = DriverObject;
 
     DriverObject->MajorFunction[IRP_MJ_CREATE]              = Ext2BuildRequest;
     DriverObject->MajorFunction[IRP_MJ_CLOSE]               = Ext2BuildRequest;

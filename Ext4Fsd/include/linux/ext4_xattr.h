@@ -59,6 +59,7 @@
 #define EXT4_XATTR_INDEX_RICHACL		8
 #define EXT4_XATTR_INDEX_ENCRYPTION		9
 
+/* On-disk xattr structs only. Do not wrap in-memory xattr_item / xattr_ref. */
 #pragma pack(push, 1)
 
 struct ext4_xattr_header {

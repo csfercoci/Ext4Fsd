@@ -1201,6 +1201,7 @@ static journal_t *journal_init_common(struct block_device *bdev,
 err_cleanup:
 	kfree(journal->j_wbuf);
 	jbd2_journal_destroy_revoke(journal);
+	rwlock_destroy(&journal->j_state_lock);
 	kfree(journal);
 	return NULL;
 }
@@ -1811,6 +1812,7 @@ int jbd2_journal_destroy(journal_t *journal)
 	/*if (journal->j_chksum_driver)
 		crypto_free_shash(journal->j_chksum_driver);*/
 	kfree(journal->j_wbuf);
+	rwlock_destroy(&journal->j_state_lock);
 	kfree(journal);
     //DbgPrint("jbd2_journal_destroy: end\n");
 

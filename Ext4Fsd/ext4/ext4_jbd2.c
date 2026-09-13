@@ -851,23 +851,32 @@ int __ext4_journal_stop(const char *where, unsigned int line, void *icb, handle_
             }
 
             /* Merge buffers (deduplicated).  Each eh buffer carries one
-             * get_bh reference: transfer it to tail for non-duplicates,
-             * release it for duplicates (tail already holds a ref). */
-            for (i = 0; i < eh->nbuffers; i++) {
-                int dup = 0;
-                for (j = 0; j < tail->nbuffers; j++) {
-                    if (tail->buffers[j] == eh->buffers[i]) {
-                        dup = 1;
-                        break;
+             * get_bh reference: transfer it to tail for non-duplicates.
+             * Duplicates remain owned by eh and are released after dropping
+             * j_checkpoint_mutex; put_bh/__brelse can flush a dirty bh even
+             * when this decrement does not take b_count to zero. */
+            {
+                int nrelease = 0;
+                int nbuffers = eh->nbuffers;
+
+                for (i = 0; i < nbuffers; i++) {
+                    int dup = 0;
+                    for (j = 0; j < tail->nbuffers; j++) {
+                        if (tail->buffers[j] == eh->buffers[i]) {
+                            dup = 1;
+                            break;
+                        }
                     }
+
+                    if (!dup)
+                        tail->buffers[tail->nbuffers++] = eh->buffers[i];
+                    else
+                        eh->buffers[nrelease++] = eh->buffers[i];
                 }
-                if (!dup)
-                    tail->buffers[tail->nbuffers++] = eh->buffers[i];
-                else
-                    put_bh(eh->buffers[i]);
+
+                /* Only duplicate refs are still owned by eh. */
+                eh->nbuffers = nrelease;
             }
-            /* References handled above; don't double-release on free. */
-            eh->nbuffers = 0;
 
             /*
              * Merge revokes: skip blocks that were just re-dirtied in
@@ -891,6 +900,7 @@ int __ext4_journal_stop(const char *where, unsigned int line, void *icb, handle_
             }
 
             mutex_unlock(&eh->journal->j_checkpoint_mutex);
+            ext4_handle_release_buffers(eh);
             kfree(eh);
             return 0;
         }

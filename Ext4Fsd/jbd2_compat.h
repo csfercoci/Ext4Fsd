@@ -24,12 +24,32 @@ static inline void schedule_hrtimeout(ktime_t *expires, int mode) { }
 #define round_jiffies_up(x) (x)
 static inline void add_timer(void *t) { }
 
-#define read_lock(lock)
-#define read_unlock(lock)
-#define write_lock(lock)
-#define write_unlock(lock)
+/*
+ * j_state_lock: Windows ERESOURCE (shared = read, exclusive = write).
+ * All callers are at PASSIVE_LEVEL (thread context), so ERESOURCE is safe.
+ */
+#include <wdm.h>
 
-typedef int rwlock_t;
+typedef ERESOURCE rwlock_t;
+
+static inline void rwlock_init(rwlock_t *lock) {
+    ExInitializeResourceLite(lock);
+}
+static inline void read_lock(rwlock_t *lock) {
+    ExAcquireResourceSharedLite(lock, TRUE);
+}
+static inline void read_unlock(rwlock_t *lock) {
+    ExReleaseResourceLite(lock);
+}
+static inline void write_lock(rwlock_t *lock) {
+    ExAcquireResourceExclusiveLite(lock, TRUE);
+}
+static inline void write_unlock(rwlock_t *lock) {
+    ExReleaseResourceLite(lock);
+}
+static inline void rwlock_destroy(rwlock_t *lock) {
+    ExDeleteResourceLite(lock);
+}
 struct rw_semaphore { int dummy; };
 
 struct lock_class_key { int dummy; };

@@ -289,13 +289,35 @@ Ext2LoadGroup(IN PEXT2_VCB Vcb)
     return rc;
 }
 
+/*
+ * Release cached buffer heads (and, when bTeardown, EVERY pinned bh)
+ * for this volume.
+ *
+ * Every buffer_head pins its data through the volume stream cache map
+ * (CcPinRead/CcPreparePinWrite in get_block_bh_pin) and that pin is only
+ * dropped by free_buffer_head.  Uninitializing the stream cache map while
+ * any pin is outstanding makes CcDeleteBcbs BugCheck 0x34
+ * (CACHE_MANAGER, arg1 0xFE3) - observed on real dumps where a failed
+ * mount ran Ext2SyncUninitializeCacheMap with group/journal bh's still
+ * pinned.  Both teardown paths (Ext2TearDownStream, the mount-failure
+ * __finally in Ext2InitializeVcb) MUST call this first.
+ *
+ * bTeardown=FALSE keeps the historic runtime behavior: only b_count==0
+ * bh's parked on bd_bh_free are released, and only once VCB_INITIALIZED.
+ * bTeardown=TRUE runs during volume teardown: bd_bh_lock/bd_bh_free are
+ * already initialized, VCB_INITIALIZED may not be set (failed mount), and
+ * any bh still referenced (a refcount leak whose owner is gone) is force
+ * freed anyway - releasing its BCB pin is mandatory for the cache map
+ * teardown, and nothing can still be using it: kjournald was joined and
+ * the journal destroyed before this runs.
+ */
 VOID
-Ext2DropBH(IN PEXT2_VCB Vcb)
+Ext2DropBHEx(IN PEXT2_VCB Vcb, IN BOOLEAN bTeardown)
 {
     struct ext4_sb_info *sbi = &Vcb->sbi;
 
     /* do nothing if Vcb is not initialized yet */
-    if (!IsFlagOn(Vcb->Flags, VCB_INITIALIZED))
+    if (!bTeardown && !IsFlagOn(Vcb->Flags, VCB_INITIALIZED))
         return;
 
     __try {
@@ -318,11 +340,35 @@ Ext2DropBH(IN PEXT2_VCB Vcb)
             }
         }
 
+        if (bTeardown) {
+            /* Teardown: force-release anything still referenced in the
+             * block tree (leaked pins).  Releasing the BCB pin is what
+             * matters - Cc teardown bugchecks otherwise. */
+            while (Vcb->bd.bd_bh_root.rb_node) {
+                struct buffer_head *bh = container_of(
+                                              Vcb->bd.bd_bh_root.rb_node,
+                                              struct buffer_head, b_rb_node);
+                if (atomic_read(&bh->b_count)) {
+                    DEBUG(DL_ERR, ("Ext2DropBH: teardown frees busy bh blk=%llu cnt=%d\n",
+                                   (unsigned long long)bh->b_blocknr,
+                                   atomic_read(&bh->b_count)));
+                }
+                buffer_head_remove(&Vcb->bd, bh);
+                free_buffer_head(bh);
+            }
+        }
+
     } __finally {
         ExReleaseResourceLite(&Vcb->bd.bd_bh_lock);
     }
 
     ClearFlag(Vcb->Flags, VCB_BEING_DROPPED);
+}
+
+VOID
+Ext2DropBH(IN PEXT2_VCB Vcb)
+{
+    Ext2DropBHEx(Vcb, FALSE);
 }
 
 VOID

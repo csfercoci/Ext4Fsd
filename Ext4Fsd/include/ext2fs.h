@@ -517,6 +517,9 @@ typedef struct _EXT2_GLOBAL {
     /* Pointer to the cdrom device object */
     PDEVICE_OBJECT              CdromdevObject;
 
+    /* Owning driver object — used to restore DriverUnload on service stop */
+    PDRIVER_OBJECT              DriverObject;
+
     /* List of mounted volumes */
     LIST_ENTRY                  VcbList;
 
@@ -1964,6 +1967,12 @@ Ext2PutGroup(IN PEXT2_VCB Vcb);
 
 VOID
 Ext2DropBH(IN PEXT2_VCB Vcb);
+
+/* Teardown variant: releases EVERY pinned bh (force-frees leaked
+ * references) so the volume stream cache map can be uninitialized
+ * without CcDeleteBcbs bugchecking 0x34 on outstanding BCB pins. */
+VOID
+Ext2DropBHEx(IN PEXT2_VCB Vcb, IN BOOLEAN bTeardown);
 
 NTSTATUS
 Ext2FlushVcb(IN PEXT2_VCB Vcb);

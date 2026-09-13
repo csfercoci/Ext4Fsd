@@ -3126,6 +3126,16 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
              * must be stopped before any VCB/cache/resource teardown. */
             Ext2TearDownJournal(Vcb, FALSE);
 
+            /* Release every pinned buffer head (journal superblock, group
+             * descriptors, bitmaps read during the failed mount) BEFORE
+             * the stream cache map uninit below and BEFORE bd_bh_cache is
+             * destroyed.  Their BCB pins would otherwise BugCheck 0x34 in
+             * CcDeleteBcbs (seen in real dumps: 0x34/0xFE3 from
+             * Ext2SyncUninitializeCacheMap on this exact path).  VCB_INIT-
+             * IALIZED is not set here, so the teardown variant is
+             * required; bd_bh_lock/bd_bh_free were initialized early. */
+            Ext2DropBHEx(Vcb, TRUE);
+
             if (Vcb->McbTree) {
                 Ext2FreeMcb(Vcb, Vcb->McbTree);
             }
@@ -3281,6 +3291,16 @@ Ext2TearDownStream(IN PEXT2_VCB Vcb)
      */
     Ext2TearDownJournal(Vcb, TRUE);
 
+    /*
+     * Release every pinned buffer head BEFORE uninitializing the stream
+     * cache map: journal superblock / group descriptor / bitmap bh's pin
+     * through Vcb->Volume, and CcUninitializeCacheMap with outstanding
+     * BCB pins BugChecks 0x34 (CACHE_MANAGER) in CcDeleteBcbs.  Kjournald
+     * is joined and the journal destroyed above, so nothing can still be
+     * using them.
+     */
+    Ext2DropBHEx(Vcb, TRUE);
+
     if (Stream) {
 
         Vcb->Volume = NULL;
@@ -3326,7 +3346,9 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
      */
     ASSERT(Vcb->sbi.s_journal == NULL);
 
-    Ext2DropBH(Vcb);
+    /* Defensive teardown drop: Ext2TearDownStream already dropped when a
+     * stream existed; this covers the Volume==NULL path.  Idempotent. */
+    Ext2DropBHEx(Vcb, TRUE);
 
     if (Vcb->bd.bd_bh_cache)
         kmem_cache_destroy(Vcb->bd.bd_bh_cache);

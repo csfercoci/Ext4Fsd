@@ -5,6 +5,11 @@
 - Hungarian + `IN/OUT` annotations; `__try/__finally` for cleanup.
 - `kfree` and `kmem_cache_destroy` macros are NULL-safe.
 
+## Header pack / include order
+- `__attribute__((packed))` is a no-op (`types.h`). On-disk layout uses `pshpack1.h` or `#pragma pack(push, 1)`.
+- **Never** include `jbd2.h` / `module.h` / `journal-head.h` / `fs.h` under pack(1). Those define `journal_s` / `mutex` / `FAST_MUTEX`. `jbd2/*.c` includes `jbd2.h` unpacked; packing in `ext4.h` shifted `j_checkpoint_mutex` 0x180→0x17C and `ExReleaseFastMutex` AVd (bugcheck 1000007E).
+- Order: in-memory headers first, then `pshpack1` for on-disk structs in that file, then `poppack`. `ext4_xattr.h` / `ext4_ext.h` pack only their disk structs.
+
 ## Endianness / type gotchas
 - Superblock fields are `__le32` — wrap with `cpu_to_le32` / `le32_to_cpu` (e.g. `s_last_orphan`).
 - `Vcb->SuperBlock` → `PEXT2_SUPER_BLOCK` (`struct ext3_super_block`). Driver also exposes `&Vcb->sb` (Linux `super_block`); use `EXT4_SB(&Vcb->sb)->s_journal` to test for journal.

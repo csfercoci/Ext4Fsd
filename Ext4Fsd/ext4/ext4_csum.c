@@ -197,10 +197,38 @@ __u32 crc32c(__u32 crc, const __u8 *data, unsigned int length)
 	return crc;
 }
 
+/*
+ * Safe CRC32C wrapper for Windows kernel.
+ *
+ * A buffer_head's b_data can become stale (freed/reused) between the time the
+ * caller obtains it and the CRC32 instruction dereferences it — particularly
+ * in the journal recovery and commit paths.  A raw CRC32 on an invalid pointer
+ * triggers BugCheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA).
+ *
+ * __try/__except catches the page-fault and returns the seed CRC unchanged so
+ * the caller sees a checksum mismatch instead of a BSOD.  The caller (e.g.
+ * jbd2_descriptor_block_csum_verify) will then report -EFSBADCRC and the
+ * journal path handles it gracefully.
+ */
 __u32 ext4_chksum(struct ext4_sb_info *sbi, __u32 crc,
 			      const void *buffer, unsigned int length)
 {
-    return crc32c(crc, buffer, length);
+    __u32 result = crc;
+
+    if (!buffer || !length)
+        return crc;
+
+    __try {
+        result = crc32c(crc, buffer, length);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DEBUG(DL_ERR, ("ext4_chksum: EXCEPTION 0x%08X reading buffer %p len %u\n",
+                       GetExceptionCode(), buffer, length));
+        /* Return the seed CRC unchanged — callers that compare against a
+         * stored checksum will see a mismatch and handle it as -EFSBADCRC. */
+        result = crc;
+    }
+
+    return result;
 }
 
 __u32 ext4_chksum_batch(struct ext4_sb_info *sbi, __u32 crc,
@@ -208,7 +236,15 @@ __u32 ext4_chksum_batch(struct ext4_sb_info *sbi, __u32 crc,
 {
     int i;
     for (i = 0; i < count; i++) {
-        crc = crc32c(crc, buffers[i], lengths[i]);
+        if (!buffers[i] || !lengths[i])
+            continue;
+        __try {
+            crc = crc32c(crc, buffers[i], lengths[i]);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            DEBUG(DL_ERR, ("ext4_chksum_batch: EXCEPTION 0x%08X buf[%d]=%p len=%u\n",
+                           GetExceptionCode(), i, buffers[i], lengths[i]));
+            /* Keep running CRC — caller will detect mismatch */
+        }
     }
     return crc;
 }
