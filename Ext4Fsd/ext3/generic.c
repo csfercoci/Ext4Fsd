@@ -320,6 +320,12 @@ Ext2DropBHEx(IN PEXT2_VCB Vcb, IN BOOLEAN bTeardown)
     if (!bTeardown && !IsFlagOn(Vcb->Flags, VCB_INITIALIZED))
         return;
 
+    /* Never walk an uninitialized (zeroed) bd: an early mount failure
+     * (before Ext2InitializeVcb's bd init) reaches teardown with
+     * bd_bh_free.Flink == NULL; RemoveHeadList on that would crash. */
+    if (Vcb->bd.bd_bh_free.Flink == NULL)
+        return;
+
     __try {
 
         /* acquire bd lock to avoid bh creation */

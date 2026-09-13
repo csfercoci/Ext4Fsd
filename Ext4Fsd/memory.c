@@ -2579,6 +2579,9 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
     BOOLEAN                     ExtentsInitialized = FALSE;
     BOOLEAN                     InodeLookasideInitialized = FALSE;
     BOOLEAN                     GroupLoaded = FALSE;
+    /* set once bd_bh_root/bd_bh_free/bd_bh_lock are initialized: the
+       failure path may uninitialize and delete them only after this */
+    BOOLEAN                     BdInitialized = FALSE;
 
     __try {
 
@@ -2829,6 +2832,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         ExInitializeResourceLite(&Vcb->bd.bd_bh_lock);
         KeInitializeEvent(&Vcb->bd.bd_bh_notify,
                            NotificationEvent, TRUE);
+        BdInitialized = TRUE;
         Vcb->bd.bd_bh_cache = kmem_cache_create("bd_bh_buffer",
                                                 Vcb->BlockSize, 0, 0, NULL);
         if (!Vcb->bd.bd_bh_cache) {
@@ -3133,8 +3137,13 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
              * CcDeleteBcbs (seen in real dumps: 0x34/0xFE3 from
              * Ext2SyncUninitializeCacheMap on this exact path).  VCB_INIT-
              * IALIZED is not set here, so the teardown variant is
-             * required; bd_bh_lock/bd_bh_free were initialized early. */
-            Ext2DropBHEx(Vcb, TRUE);
+             * required.  Guard on BdInitialized: failures before the bd
+             * init (e.g. FsRtlInitializeLargeMcb exception) reach this
+             * path with a ZEROED bd_bh_free/bd_bh_lock - walking those
+             * would crash on RemoveHeadList(NULL). */
+            if (BdInitialized) {
+                Ext2DropBHEx(Vcb, TRUE);
+            }
 
             if (Vcb->McbTree) {
                 Ext2FreeMcb(Vcb, Vcb->McbTree);
@@ -3151,6 +3160,12 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                     if (GroupLoaded)
                         Ext2PutGroup(Vcb);
                     kmem_cache_destroy(Vcb->bd.bd_bh_cache);
+                }
+                /* bd_bh_lock leaks without this: the success path deletes
+                 * it in Ext2DestroyVcb, but a failed mount never gets
+                 * there and this __finally owns the whole cleanup. */
+                if (BdInitialized) {
+                    ExDeleteResourceLite(&Vcb->bd.bd_bh_lock);
                 }
                 FsRtlUninitializeLargeMcb(&(Vcb->Extents));
             }
