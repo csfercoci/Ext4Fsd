@@ -25,15 +25,11 @@ NTSTATUS
 Ext2ShutDown (IN PEXT2_IRP_CONTEXT IrpContext)
 {
     NTSTATUS                Status;
-
-    PIRP                    Irp;
-
+    NTSTATUS                VolumeStatus;
     PEXT2_VCB               Vcb;
     PLIST_ENTRY             ListEntry;
 
     BOOLEAN                 GlobalResourceAcquired = FALSE;
-
-    LARGE_INTEGER           SysTime, LinuxTime;
 
     __try {
 
@@ -42,8 +38,6 @@ Ext2ShutDown (IN PEXT2_IRP_CONTEXT IrpContext)
         ASSERT(IrpContext);
         ASSERT((IrpContext->Identifier.Type == EXT2ICX) &&
                (IrpContext->Identifier.Size == sizeof(EXT2_IRP_CONTEXT)));
-
-        Irp = IrpContext->Irp;
 
         if (!ExAcquireResourceExclusiveLite(
                     &Ext2Global->Resource,
@@ -60,35 +54,28 @@ Ext2ShutDown (IN PEXT2_IRP_CONTEXT IrpContext)
 
             Vcb = CONTAINING_RECORD(ListEntry, EXT2_VCB, Next);
 
-            if (ExAcquireResourceExclusiveLite(
-                        &Vcb->MainResource,
-                        TRUE )) {
-
+            if (ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE)) {
                 if (IsMounted(Vcb)) {
-
-                    /* update fs write time */
-                    KeQuerySystemTimePrecise(&SysTime);
-                    Ext2TimeToSecondsSince1970(&SysTime, &LinuxTime.LowPart, &LinuxTime.HighPart);
-                    Vcb->SuperBlock->s_wtime = LinuxTime.LowPart;
-                    Vcb->SuperBlock->s_wtime_hi = (UCHAR)LinuxTime.HighPart;
-
-                    /* update mount count */
-                    Vcb->SuperBlock->s_mnt_count++;
-                    Ext2SaveSuper(IrpContext, Vcb);
-
-                    /* flush dirty cache for all files */
-                    Ext2FlushFiles(IrpContext, Vcb, TRUE);
-
-                    /* flush volume stream's cache to disk */
-                    Ext2FlushVolume(IrpContext, Vcb, TRUE);
-
-                    /* ensure all dirty pinned pages reach disk before shutdown */
-                    CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
-
-                    /* send shutdown request to underlying disk */
-                    Ext2DiskShutDown(Vcb);
+                    /* Preserve the first error, but still notify the lower
+                     * device: failing this IRP cannot stop system shutdown. */
+                    VolumeStatus = Ext2FlushFiles(IrpContext, Vcb, TRUE);
+                    if (NT_SUCCESS(Status) && !NT_SUCCESS(VolumeStatus))
+                        Status = VolumeStatus;
+                    if (NT_SUCCESS(VolumeStatus)) {
+                        VolumeStatus = Ext2FlushVolume(IrpContext, Vcb, TRUE);
+                        if (NT_SUCCESS(Status) && !NT_SUCCESS(VolumeStatus))
+                            Status = VolumeStatus;
+                    }
+                    /* Even if the filesystem flush failed, persist writes
+                     * already submitted before notifying the lower device.
+                     * This does not make the failed filesystem flush durable. */
+                    VolumeStatus = Ext2DiskFlushBuffers(Vcb);
+                    if (NT_SUCCESS(Status) && !NT_SUCCESS(VolumeStatus))
+                        Status = VolumeStatus;
+                    VolumeStatus = Ext2DiskShutDown(Vcb);
+                    if (NT_SUCCESS(Status) && !NT_SUCCESS(VolumeStatus))
+                        Status = VolumeStatus;
                 }
-
                 ExReleaseResourceLite(&Vcb->MainResource);
             }
         }

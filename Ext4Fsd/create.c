@@ -924,8 +924,20 @@ Ext2CreateFile(
 
     *OpPostIrp = FALSE;
 
-    if (Vcb && Vcb->Identifier.Type == EXT2VCB && IsMounted(Vcb) && !IsVcbReadOnly(Vcb)) {
-        OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 64);
+    /* EA writes lack live metadata rollback.  Reject before inode creation
+     * or overwrite can change the filesystem, without blocking plain opens. */
+    if (CreateDisposition != FILE_OPEN &&
+        (Irp->AssociatedIrp.SystemBuffer != NULL ||
+         IrpSp->Parameters.Create.EaLength != 0)) {
+        Irp->IoStatus.Information = 0;
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if ((CreateDisposition != FILE_OPEN || DeleteOnClose) &&
+        Vcb && Vcb->Identifier.Type == EXT2VCB && IsMounted(Vcb) && !IsVcbReadOnly(Vcb)) {
+        Status = Ext2JournalNestedStart(IrpContext, Vcb, 64, &OwnsTxn);
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
     __try {
@@ -1850,7 +1862,9 @@ Openit:
         }
 
         if (OwnsTxn) {
-            Ext2JournalStop(IrpContext, Vcb);
+            NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+            if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+                Status = StopStatus;
         }
     }
 
@@ -2093,7 +2107,9 @@ Ext2CreateInode(
      * blocks (inode bitmap, group desc, superblock, dir block(s),
      * inode block, optional extent root, indirect blocks).
      */
-    OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 16);
+    Status = Ext2JournalNestedStart(IrpContext, Vcb, 16, &OwnsTxn);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     Status = Ext2NewInode(IrpContext, Vcb, iGrp, Type, &iNo);
     if (!NT_SUCCESS(Status)) {
@@ -2131,12 +2147,20 @@ Ext2CreateInode(
 
     /* Force using extent */
     if (IsFlagOn(SUPER_BLOCK->s_feature_incompat, EXT4_FEATURE_INCOMPAT_EXTENTS)) {
+        int err;
         Inode.i_flags |= EXT2_EXTENTS_FL;
-        ext4_ext_tree_init(IrpContext, NULL, &Inode);
+        err = ext4_ext_tree_init(IrpContext, (handle_t *)IrpContext->Handle, &Inode);
+        if (err) {
+            Status = Ext2WinntError(err);
+            goto errorout;
+        }
         /* ext4_ext_tree_init will save inode body */
     } else {
         /* save inode body to cache */
-        Ext2SaveInode(IrpContext, Vcb, &Inode);
+        if (!Ext2SaveInode(IrpContext, Vcb, &Inode)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto errorout;
+        }
     }
 
     /* add new entry to its parent */
@@ -2163,8 +2187,11 @@ errorout:
     if (Dentry)
         Ext2FreeEntry(Dentry);
 
-    if (OwnsTxn)
-        Ext2JournalStop(IrpContext, Vcb);
+    if (OwnsTxn) {
+        NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+            Status = StopStatus;
+    }
 
     return Status;
 }
@@ -2181,6 +2208,15 @@ Ext2SupersedeOrOverWriteFile(
 {
     LARGE_INTEGER   CurrentTime;
     LARGE_INTEGER   Size;
+
+    /* EA replacement can fail after inspecting or allocating xattr blocks.
+     * Until overwrite and EA replacement are one atomic operation, reject it
+     * before purging or truncating the existing file. */
+    if (IrpContext->Irp->AssociatedIrp.SystemBuffer != NULL ||
+        IoGetCurrentIrpStackLocation(IrpContext->Irp)->Parameters.Create.EaLength != 0)
+        return STATUS_NOT_SUPPORTED;
+    if (!INODE_HAS_EXTENT(Fcb->Inode))
+        return STATUS_NOT_SUPPORTED;
 
     KeQuerySystemTimePrecise(&CurrentTime);
 

@@ -1,0 +1,111 @@
+Opened log file 'C:\dev\Ext4Fsd\dumps\an_090626-15093-01b.txt'
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.000 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.016 seconds
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\090626-15093-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: TriageDumpDataExtArray.HeaderSize is 0
+WARNING: Failed to read dump data exension data
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff804`b0400000 PsLoadedModuleList = 0xfffff804`b12f53d0
+Debug session time: Sun Sep  6 16:22:11.832 2026 (UTC + 2:00)
+System Uptime: 0 days 0:43:49.827
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+........................
+Loading User Symbols
+
+Loading unloaded module list
+...................................
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+For analysis of this file, run !analyze -v
+9: kd> .reload /f Ext2Fsd.sys; !analyze -v; .bugcheck; kv; u Ext2Fsd!Ext2TakePendingJournalHandle; u Ext2Fsd!Ext2KjournaldThread; q
+analyze is not extension gallery command
+No export analyze found
+Bugcheck code 1000007E
+Arguments ffffffff`c0000005 fffff804`b071404f ffffcc07`37367208 ffffa080`71cc7900
+Child-SP          RetAddr               : Args to Child                                                           : Call Site
+ffffcc07`37367440 fffff804`460a6fce     : 00000000`00000080 00000000`00000000 ffffb589`17a8c080 ffffb589`216c41b0 : nt!ExReleaseFastMutex+0x9f
+ffffcc07`373674b0 fffff804`460a69fe     : ffffb589`216c41b0 ffffb589`187cba60 fffff804`460a6920 fffff804`b1239d00 : Ext2Fsd!Ext2TakePendingJournalHandle+0xae
+ffffcc07`373674f0 fffff804`b08950aa     : ffffb589`216c41b0 fffff804`460a6920 ffffcd00`00000000 ffffa080`71ca2180 : Ext2Fsd!Ext2KjournaldThread+0xde
+ffffcc07`37367570 fffff804`b0aaf354     : ffffa080`71ca2180 ffffb589`17a8c080 fffff804`b0895050 fffff804`b0650c20 : nt!PspSystemThreadStartup+0x5a
+ffffcc07`373675c0 00000000`00000000     : ffffcc07`37368000 ffffcc07`37361000 00000000`00000000 00000000`00000000 : nt!KiStartSystemThread+0x34
+Ext2Fsd!Ext2TakePendingJournalHandle:
+fffff804`460a6f20 4889542410      mov     qword ptr [rsp+10h],rdx
+fffff804`460a6f25 48894c2408      mov     qword ptr [rsp+8],rcx
+fffff804`460a6f2a 4883ec38        sub     rsp,38h
+fffff804`460a6f2e 488b442448      mov     rax,qword ptr [rsp+48h]
+fffff804`460a6f33 48057c010000    add     rax,17Ch
+fffff804`460a6f39 488bc8          mov     rcx,rax
+fffff804`460a6f3c ff150e540300    call    qword ptr [Ext2Fsd!_imp_ExAcquireFastMutex (fffff804`460dc350)]
+fffff804`460a6f42 488b442440      mov     rax,qword ptr [rsp+40h]
+Ext2Fsd!Ext2KjournaldThread:
+fffff804`460a6920 48894c2408      mov     qword ptr [rsp+8],rcx
+fffff804`460a6925 4883ec78        sub     rsp,78h
+fffff804`460a6929 488b842480000000 mov     rax,qword ptr [rsp+80h]
+fffff804`460a6931 4889442438      mov     qword ptr [rsp+38h],rax
+fffff804`460a6936 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a693b 480510070000    add     rax,710h
+fffff804`460a6941 488bc8          mov     rcx,rax
+fffff804`460a6944 e887e2fdff      call    Ext2Fsd!EXT4_SB (fffff804`46084bd0)
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'

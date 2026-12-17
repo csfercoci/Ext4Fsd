@@ -42,12 +42,20 @@ static ext4_fsblk_t ext4_new_meta_blocks(void *icb, struct inode *inode,
 	return block;
 }
 
-static void ext4_free_blocks(void *icb, struct inode *inode,
+static int ext4_free_blocks(void *icb, struct inode *inode,
 	ext4_fsblk_t block, int count, int flags)
 {
-	Ext2FreeBlock((PEXT2_IRP_CONTEXT)icb, inode->i_sb->s_priv, (ULONG)block, count);
+	NTSTATUS status;
+	if (count <= 0 || block > MAXULONG ||
+	    (__u64)count - 1 > (__u64)MAXULONG - block ||
+	    inode->i_blocks < (__u64)count * (inode->i_sb->s_blocksize >> 9))
+		return -EIO;
+	status = Ext2FreeBlock((PEXT2_IRP_CONTEXT)icb,
+		inode->i_sb->s_priv, (ULONG)block, count);
+	if (!NT_SUCCESS(status))
+		return Ext2LinuxError(status);
 	inode->i_blocks -= count * (inode->i_sb->s_blocksize >> 9);
-	return;
+	return 0;
 }
 
 static inline ext4_fsblk_t ext4_inode_to_goal_block(struct inode *inode)
@@ -60,7 +68,7 @@ static inline ext4_fsblk_t ext4_inode_to_goal_block(struct inode *inode)
 #define NAME_HASH_SHIFT 5
 #define VALUE_HASH_SHIFT 16
 
-static inline void ext4_xattr_compute_hash(struct ext4_xattr_header *header,
+static void ext4_xattr_compute_hash(struct ext4_xattr_header *header,
 					   struct ext4_xattr_entry *entry)
 {
 	__u32 hash = 0;
@@ -121,7 +129,6 @@ static int ext4_xattr_item_cmp(struct rb_node *_a,
 	int result;
 	struct ext4_xattr_item *a, *b;
 	a = container_of(_a, struct ext4_xattr_item, node);
-	a = container_of(_a, struct ext4_xattr_item, node);
 	b = container_of(_b, struct ext4_xattr_item, node);
 
 	if (a->is_data && !b->is_data)
@@ -140,7 +147,7 @@ static int ext4_xattr_item_cmp(struct rb_node *_a,
 	if (a->name_len > b->name_len)
 		return 1;
 
-	return memcmp(a->name, b->name, a->name_len);
+	return a->name_len ? memcmp(a->name, b->name, a->name_len) : 0;
 }
 
 //
@@ -200,7 +207,8 @@ ext4_xattr_item_alloc(__u8 name_index, const char *name, size_t name_len)
 	item->data_size = 0;
 	INIT_LIST_HEAD(&item->list_node);
 
-	memcpy(item->name, name, name_len);
+	if (name_len)
+		memcpy(item->name, name, name_len);
 
 	if (name_index == EXT4_XATTR_INDEX_SYSTEM &&
 	    name_len == 4 &&
@@ -217,7 +225,7 @@ static int ext4_xattr_item_alloc_data(struct ext4_xattr_item *item,
 {
 	void *data = NULL;
 	ASSERT(!item->data);
-	data = kmalloc(data_size, GFP_NOFS);
+	data = kmalloc(data_size ? data_size : 1, GFP_NOFS);
 	if (!data)
 		return -ENOMEM;
 
@@ -242,11 +250,12 @@ static int ext4_xattr_item_resize_data(struct ext4_xattr_item *item,
 {
 	if (new_data_size != item->data_size) {
 		void *new_data;
-		new_data = kmalloc(new_data_size, GFP_NOFS);
+		new_data = kmalloc(new_data_size ? new_data_size : 1, GFP_NOFS);
 		if (!new_data)
 			return -ENOMEM;
 
-		memcpy(new_data, item->data, item->data_size);
+		memcpy(new_data, item->data,
+		       item->data_size < new_data_size ? item->data_size : new_data_size);
 		kfree(item->data);
 
 		item->data = new_data;
@@ -269,6 +278,8 @@ static void *ext4_xattr_entry_data(struct ext4_xattr_ref *xattr_ref,
 {
 	char *ret;
 	int block_size;
+	if (!le32_to_cpu(entry->e_value_size))
+		return entry;
 	if (in_inode) {
 		struct ext4_xattr_ibody_header *header;
 		struct ext4_xattr_entry *first_entry;
@@ -292,20 +303,87 @@ static void *ext4_xattr_entry_data(struct ext4_xattr_ref *xattr_ref,
 	return ret;
 }
 
+static struct ext4_xattr_item *
+ext4_xattr_lookup_item(struct ext4_xattr_ref *xattr_ref, __u8 name_index,
+		       const char *name, size_t name_len);
+
+/* Validate the whole table before parsing any names or values.  Value offsets
+ * are relative to the first inline entry or to the external block header. */
+static int ext4_xattr_validate_entries(const void *base, size_t size,
+				       size_t first)
+{
+	const unsigned char *bytes = (const unsigned char *)base;
+	size_t pos = first, end, value_min = size;
+
+	if (first > size)
+		return -EIO;
+	for (;;) {
+		const struct ext4_xattr_entry *entry;
+		size_t len, offset, value_size, padded;
+		if (size - pos < sizeof(__u32))
+			return -EIO;
+		entry = (const struct ext4_xattr_entry *)(bytes + pos);
+		if (EXT4_XATTR_IS_LAST_ENTRY(entry)) {
+			end = pos + sizeof(__u32);
+			break;
+		}
+		if (size - pos < sizeof(*entry))
+			return -EIO;
+		len = EXT4_XATTR_LEN(entry->e_name_len);
+		if (len > size - pos || le32_to_cpu(entry->e_value_block))
+			return -EIO;
+		value_size = le32_to_cpu(entry->e_value_size);
+		offset = le16_to_cpu(entry->e_value_offs);
+		if (value_size) {
+			if ((offset & EXT4_XATTR_ROUND) || offset > size ||
+			    value_size > size - offset || value_size > size - EXT4_XATTR_ROUND)
+				return -EIO;
+			padded = EXT4_XATTR_SIZE(value_size);
+			if (padded > size - offset)
+				return -EIO;
+			if (offset < value_min)
+				value_min = offset;
+		}
+		pos += len;
+	}
+	if (end > value_min)
+		return -EIO;
+
+	return 0;
+}
+
+/* Validate the external block header and entry table before parsing or
+ * rewriting it.  The checksum covers the physical block number, so it is
+ * always verified against this buffer's own block. */
+static int ext4_xattr_check_block(struct ext4_xattr_ref *xattr_ref)
+{
+	struct ext4_xattr_header *hdr = EXT4_XATTR_BHDR(xattr_ref->block_bh);
+	__u32 refs;
+
+	if (xattr_ref->fs->BlockSize < sizeof(*hdr) + sizeof(__u32))
+		return -EIO;
+	refs = le32_to_cpu(hdr->h_refcount);
+	if (le32_to_cpu(hdr->h_magic) != EXT4_XATTR_MAGIC ||
+	    le32_to_cpu(hdr->h_blocks) != 1 || !refs ||
+	    refs > EXT4_XATTR_REFCOUNT_MAX || hdr->h_reserved[0] ||
+	    hdr->h_reserved[1] || hdr->h_reserved[2] ||
+	    !ext4_xattr_block_csum_verify(&xattr_ref->inode_ref->Inode,
+					  xattr_ref->block_bh))
+		return -EIO;
+	return ext4_xattr_validate_entries(hdr, xattr_ref->fs->BlockSize,
+					   sizeof(*hdr));
+}
+
 static int ext4_xattr_block_fetch(struct ext4_xattr_ref *xattr_ref)
 {
 	int ret = 0;
-	size_t size_rem;
 	void *data;
 	struct ext4_xattr_entry *entry = NULL;
 
 	ASSERT(xattr_ref->block_bh->b_data);
 	entry = EXT4_XATTR_BFIRST(xattr_ref->block_bh);
 
-	size_rem = xattr_ref->fs->BlockSize;
-	for (; size_rem > 0 && !EXT4_XATTR_IS_LAST_ENTRY(entry);
-	     entry = EXT4_XATTR_NEXT(entry),
-	     size_rem -= EXT4_XATTR_LEN(entry->e_name_len)) {
+	for (; !EXT4_XATTR_IS_LAST_ENTRY(entry); entry = EXT4_XATTR_NEXT(entry)) {
 		struct ext4_xattr_item *item;
 		char *e_name = EXT4_XATTR_NAME(entry);
 
@@ -315,6 +393,11 @@ static int ext4_xattr_block_fetch(struct ext4_xattr_ref *xattr_ref)
 			goto Finish;
 		}
 
+		if (ext4_xattr_lookup_item(xattr_ref, entry->e_name_index,
+					   e_name, entry->e_name_len)) {
+			ret = -EIO;
+			goto Finish;
+		}
 		item = ext4_xattr_item_alloc(entry->e_name_index, e_name,
 					     (size_t)entry->e_name_len);
 		if (!item) {
@@ -328,9 +411,12 @@ static int ext4_xattr_block_fetch(struct ext4_xattr_ref *xattr_ref)
 			goto Finish;
 		}
 		ext4_xattr_item_insert(xattr_ref, item);
-		xattr_ref->block_size_rem -=
-			EXT4_XATTR_SIZE(item->data_size) +
-			EXT4_XATTR_LEN(item->name_len);
+		{
+			size_t used = EXT4_XATTR_SIZE(item->data_size) +
+				      EXT4_XATTR_LEN(item->name_len);
+			xattr_ref->block_size_rem = used > xattr_ref->block_size_rem ?
+				0 : xattr_ref->block_size_rem - used;
+		}
 		xattr_ref->ea_size += EXT4_XATTR_SIZE(item->data_size) +
 				      EXT4_XATTR_LEN(item->name_len);
 	}
@@ -342,20 +428,14 @@ Finish:
 static int ext4_xattr_inode_fetch(struct ext4_xattr_ref *xattr_ref)
 {
 	void *data;
-	size_t size_rem;
 	int ret = 0;
 	struct ext4_xattr_ibody_header *header = NULL;
 	struct ext4_xattr_entry *entry = NULL;
-	int inode_size = xattr_ref->fs->InodeSize;
 
 	header = EXT4_XATTR_IHDR(xattr_ref->OnDiskInode);
 	entry = EXT4_XATTR_IFIRST(header);
 
-	size_rem = inode_size - EXT4_GOOD_OLD_INODE_SIZE -
-		   xattr_ref->OnDiskInode->i_extra_isize;
-	for (; size_rem > 0 && !EXT4_XATTR_IS_LAST_ENTRY(entry);
-	     entry = EXT4_XATTR_NEXT(entry),
-	     size_rem -= EXT4_XATTR_LEN(entry->e_name_len)) {
+	for (; !EXT4_XATTR_IS_LAST_ENTRY(entry); entry = EXT4_XATTR_NEXT(entry)) {
 		struct ext4_xattr_item *item;
 		char *e_name = EXT4_XATTR_NAME(entry);
 
@@ -365,6 +445,11 @@ static int ext4_xattr_inode_fetch(struct ext4_xattr_ref *xattr_ref)
 			goto Finish;
 		}
 
+		if (ext4_xattr_lookup_item(xattr_ref, entry->e_name_index,
+					   e_name, entry->e_name_len)) {
+			ret = -EIO;
+			goto Finish;
+		}
 		item = ext4_xattr_item_alloc(entry->e_name_index, e_name,
 					     (size_t)entry->e_name_len);
 		if (!item) {
@@ -379,9 +464,12 @@ static int ext4_xattr_inode_fetch(struct ext4_xattr_ref *xattr_ref)
 		}
 		item->in_inode = TRUE;
 		ext4_xattr_item_insert(xattr_ref, item);
-		xattr_ref->inode_size_rem -=
-			EXT4_XATTR_SIZE(item->data_size) +
-			EXT4_XATTR_LEN(item->name_len);
+		{
+			size_t used = EXT4_XATTR_SIZE(item->data_size) +
+				      EXT4_XATTR_LEN(item->name_len);
+			xattr_ref->inode_size_rem = used > xattr_ref->inode_size_rem ?
+				0 : xattr_ref->inode_size_rem - used;
+		}
 		xattr_ref->ea_size += EXT4_XATTR_SIZE(item->data_size) +
 				      EXT4_XATTR_LEN(item->name_len);
 	}
@@ -393,7 +481,10 @@ Finish:
 static __s32 ext4_xattr_inode_space(struct ext4_xattr_ref *xattr_ref)
 {
 	int inode_size = xattr_ref->fs->InodeSize;
-	int size_rem = inode_size - EXT4_GOOD_OLD_INODE_SIZE -
+	int size_rem;
+	if (inode_size <= EXT4_GOOD_OLD_INODE_SIZE)
+		return 0;
+	size_rem = inode_size - EXT4_GOOD_OLD_INODE_SIZE -
 			    xattr_ref->OnDiskInode->i_extra_isize;
 	return size_rem;
 }
@@ -406,15 +497,28 @@ static __s32 ext4_xattr_block_space(struct ext4_xattr_ref *xattr_ref)
 static int ext4_xattr_fetch(struct ext4_xattr_ref *xattr_ref)
 {
 	int ret = 0;
-	int inode_size = xattr_ref->fs->InodeSize;
-	if (inode_size > EXT4_GOOD_OLD_INODE_SIZE) {
-		ret = ext4_xattr_inode_fetch(xattr_ref);
-		if (ret != 0)
-			return ret;
+	size_t space = ext4_xattr_inode_space(xattr_ref);
+	if (space >= sizeof(struct ext4_xattr_ibody_header)) {
+		struct ext4_xattr_ibody_header *hdr = EXT4_XATTR_IHDR(xattr_ref->OnDiskInode);
+		if (le32_to_cpu(hdr->h_magic) == EXT4_XATTR_MAGIC) {
+			if (space < sizeof(*hdr) + sizeof(__u32))
+				return -EIO;
+			ret = ext4_xattr_validate_entries(EXT4_XATTR_IFIRST(hdr),
+							 space - sizeof(*hdr), 0);
+			if (ret)
+				return ret;
+			ret = ext4_xattr_inode_fetch(xattr_ref);
+			if (ret)
+				return ret;
+		}
 	}
 
-	if (xattr_ref->block_loaded)
+	if (xattr_ref->block_loaded) {
+		ret = ext4_xattr_check_block(xattr_ref);
+		if (ret)
+			return ret;
 		ret = ext4_xattr_block_fetch(xattr_ref);
+	}
 
 	xattr_ref->dirty = FALSE;
 	return ret;
@@ -461,6 +565,7 @@ ext4_xattr_insert_item(struct ext4_xattr_ref *xattr_ref, __u8 name_index,
 		if (xattr_ref->block_size_rem <
 		   EXT4_XATTR_SIZE(data_size) +
 		   EXT4_XATTR_LEN(item->name_len)) {
+			ext4_xattr_item_free(item);
 			if (err)
 				*err = -ENOSPC;
 
@@ -524,6 +629,7 @@ ext4_xattr_insert_item_ordered(struct ext4_xattr_ref *xattr_ref, __u8 name_index
 		if (xattr_ref->block_size_rem <
 			EXT4_XATTR_SIZE(data_size) +
 			EXT4_XATTR_LEN(item->name_len)) {
+			ext4_xattr_item_free(item);
 			if (err)
 				*err = -ENOSPC;
 
@@ -716,16 +822,16 @@ void ext4_xattr_purge_items(struct ext4_xattr_ref *xattr_ref)
 	}
 	xattr_ref->ea_size = 0;
 	if (ext4_xattr_inode_space(xattr_ref) <
-	   sizeof(struct ext4_xattr_ibody_header))
+	   sizeof(struct ext4_xattr_ibody_header) + sizeof(__u32))
 		xattr_ref->inode_size_rem = 0;
 	else
 		xattr_ref->inode_size_rem =
 		       ext4_xattr_inode_space(xattr_ref) -
-		       sizeof(struct ext4_xattr_ibody_header);
+		       sizeof(struct ext4_xattr_ibody_header) - sizeof(__u32);
 
 	xattr_ref->block_size_rem =
 		ext4_xattr_block_space(xattr_ref) -
-		sizeof(struct ext4_xattr_header);
+		sizeof(struct ext4_xattr_header) - sizeof(__u32);
 }
 
 static int ext4_xattr_try_alloc_block(struct ext4_xattr_ref *xattr_ref)
@@ -754,7 +860,6 @@ static int ext4_xattr_try_alloc_block(struct ext4_xattr_ref *xattr_ref)
 		}
 
 		xattr_ref->inode_ref->Inode.i_file_acl = xattr_block;
-		xattr_ref->IsOnDiskInodeDirty = TRUE;
 		xattr_ref->block_loaded = TRUE;
 	}
 
@@ -762,17 +867,20 @@ Finish:
 	return ret;
 }
 
-static void ext4_xattr_try_free_block(struct ext4_xattr_ref *xattr_ref)
+static int ext4_xattr_try_free_block(struct ext4_xattr_ref *xattr_ref)
 {
 	ext4_fsblk_t xattr_block;
+	int ret;
 	xattr_block = xattr_ref->inode_ref->Inode.i_file_acl;
+	ret = ext4_free_blocks(xattr_ref->IrpContext, &xattr_ref->inode_ref->Inode,
+		xattr_block, 1, 0);
+	if (ret)
+		return ret;
 	xattr_ref->inode_ref->Inode.i_file_acl = 0;
 	extents_brelse(xattr_ref->block_bh);
 	xattr_ref->block_bh = NULL;
-	ext4_free_blocks(xattr_ref->IrpContext, &xattr_ref->inode_ref->Inode,
-		xattr_block, 1, 0);
-	xattr_ref->IsOnDiskInodeDirty = TRUE;
 	xattr_ref->block_loaded = FALSE;
+	return 0;
 }
 
 static void ext4_xattr_set_block_header(struct ext4_xattr_ref *xattr_ref)
@@ -812,10 +920,50 @@ static void ext4_xattr_set_block_entry(struct ext4_xattr_item *item,
 	block_entry->e_value_size = cpu_to_le32(item->data_size);
 }
 
+/* Cross-inode serialization for external xattr block updates.  A block
+ * shared by several inodes (h_refcount > 1) must never be rewritten in
+ * place, and its refcount decision is only valid while no other sharer
+ * mutates the same bytes.  The lock covers validation, the COW decision
+ * and every buffer image mutation up to the journal snapshot, matching
+ * the capture-order contract of the journal (b_mutation_generation).
+ * Lock order: owning FCB MainResource (caller) -> XattrBlockLocks ->
+ * MetaBlock / buffer / journal locks.  Never take an xattr block lock
+ * while holding one of the lower locks, and never hold two at once (the
+ * freshly allocated COW block is private and takes no lock). */
+static struct mutex *
+ext4_xattr_block_lock(struct ext4_xattr_ref *xattr_ref, ext4_fsblk_t block)
+{
+	PEXT2_VCB Vcb = xattr_ref->fs;
+	ULONG index = (ULONG)((block ^ (block >> 16)) &
+			      (EXT2_XATTR_BLOCK_LOCK_COUNT - 1));
+
+	if (InterlockedCompareExchange(&Vcb->XattrBlockLocksReady, 1, 0) == 0) {
+		ULONG i;
+		for (i = 0; i < EXT2_XATTR_BLOCK_LOCK_COUNT; i++)
+			mutex_init_passive(&Vcb->XattrBlockLocks[i]);
+		InterlockedExchange(&Vcb->XattrBlockLocksReady, 2);
+	} else {
+		while (InterlockedCompareExchange(&Vcb->XattrBlockLocksReady,
+						  2, 2) != 2)
+			KeStallExecutionProcessor(10);
+	}
+	mutex_lock(&Vcb->XattrBlockLocks[index]);
+	return &Vcb->XattrBlockLocks[index];
+}
+
+static void ext4_xattr_block_unlock(struct mutex *lock)
+{
+	mutex_unlock(lock);
+}
+
 static int ext4_xattr_write_to_disk(struct ext4_xattr_ref *xattr_ref)
 {
 	int ret = 0;
 	BOOL block_modified = FALSE;
+	BOOL rebuild_block = FALSE;
+	BOOL needs_block = FALSE;
+	BOOL cow_block = FALSE;
+	BOOL detach_block = FALSE;
 	void *ibody_data = NULL;
 	void *block_data = NULL;
 	size_t inode_size_rem, block_size_rem;
@@ -824,65 +972,183 @@ static int ext4_xattr_write_to_disk(struct ext4_xattr_ref *xattr_ref)
 	struct ext4_xattr_entry *entry = NULL;
 	struct ext4_xattr_entry *block_entry = NULL;
 	struct ext4_xattr_item *item = NULL;
+	struct buffer_head *old_bh = NULL;
+	struct buffer_head *new_bh = NULL;
+	struct mutex *block_lock = NULL;
+	ext4_fsblk_t new_block = 0;
+	__u32 block_refs = 0;
 
 	inode_size_rem = ext4_xattr_inode_space(xattr_ref);
 	block_size_rem = ext4_xattr_block_space(xattr_ref);
-	if (inode_size_rem > sizeof(struct ext4_xattr_ibody_header)) {
+	if (inode_size_rem >= sizeof(struct ext4_xattr_ibody_header)) {
 		ibody_header = EXT4_XATTR_IHDR(xattr_ref->OnDiskInode);
 		entry = EXT4_XATTR_IFIRST(ibody_header);
 	}
 
 	if (!xattr_ref->dirty)
 		goto Finish;
+	if (EXT4_SB(&xattr_ref->fs->sb)->s_journal &&
+	    (!xattr_ref->IrpContext || !xattr_ref->IrpContext->Handle)) {
+		ret = -EIO;
+		goto Finish;
+	}
+	list_for_each_entry(item, &xattr_ref->ordered_list, struct ext4_xattr_item, list_node) {
+		if (!item->in_inode) {
+			needs_block = TRUE;
+			break;
+		}
+	}
+	/* Allocation, free, and block rewrites cannot be rolled back safely
+	 * without a journal, including when only the inline table changed. */
+	if (!EXT4_SB(&xattr_ref->fs->sb)->s_journal &&
+	    (xattr_ref->block_loaded || needs_block)) {
+		ret = -EOPNOTSUPP;
+		goto Finish;
+	}
+	/* Shared on-disk values are expanded into independent values on write. */
+	{
+		size_t inline_rem = inode_size_rem >= sizeof(*ibody_header) + sizeof(__u32) ?
+			inode_size_rem - sizeof(*ibody_header) - sizeof(__u32) : 0;
+		size_t external_rem = block_size_rem - sizeof(*block_header) - sizeof(__u32);
+		list_for_each_entry(item, &xattr_ref->ordered_list, struct ext4_xattr_item, list_node) {
+			size_t used = EXT4_XATTR_SIZE(item->data_size) + EXT4_XATTR_LEN(item->name_len);
+			size_t *remaining = item->in_inode ? &inline_rem : &external_rem;
+			if (used > *remaining) {
+				ret = -EOPNOTSUPP;
+				goto Finish;
+			}
+			*remaining -= used;
+		}
+	}
+	/* Claim the external block across inodes and validate it before any
+	 * mutation: magic, checksum, refcount and the whole entry table. */
+	if (xattr_ref->block_loaded) {
+		old_bh = xattr_ref->block_bh;
+		block_lock = ext4_xattr_block_lock(xattr_ref,
+				(ext4_fsblk_t)old_bh->b_blocknr);
+		ret = ext4_xattr_check_block(xattr_ref);
+		if (ret)
+			goto Finish;
+		block_refs = le32_to_cpu(EXT4_XATTR_BHDR(old_bh)->h_refcount);
+		if (block_refs > 1) {
+			/* A shared block is never rewritten in place.  With
+			 * entries to store externally we detach through a
+			 * COW; if the update fits inline we only drop our
+			 * reference to the shared block. */
+			if (needs_block)
+				cow_block = TRUE;
+			else
+				detach_block = TRUE;
+		}
+	}
 	/* If there are enough spaces in the ibody EA table.*/
-	if (inode_size_rem > sizeof(struct ext4_xattr_ibody_header)) {
+	if (inode_size_rem >= sizeof(struct ext4_xattr_ibody_header)) {
 		memset(ibody_header, 0, inode_size_rem);
-		ibody_header->h_magic = EXT4_XATTR_MAGIC;
-		ibody_data = (char *)ibody_header + inode_size_rem;
-		inode_size_rem -= sizeof(struct ext4_xattr_ibody_header);
+		if (inode_size_rem >= sizeof(struct ext4_xattr_ibody_header) + sizeof(__u32)) {
+			ibody_header->h_magic = EXT4_XATTR_MAGIC;
+			ibody_data = (char *)ibody_header + inode_size_rem;
+			inode_size_rem -= sizeof(struct ext4_xattr_ibody_header) + sizeof(__u32);
+		} else {
+			inode_size_rem = 0;
+		}
 
 		xattr_ref->IsOnDiskInodeDirty = TRUE;
 	}
 	/* If we need an extra block to hold the EA entries*/
-	if (xattr_ref->ea_size > inode_size_rem) {
-		if (!xattr_ref->block_loaded) {
-			ret = ext4_xattr_try_alloc_block(xattr_ref);
-			if (ret != 0)
-				goto Finish;
-		}
-		memset(xattr_ref->block_bh->b_data, 0, xattr_ref->fs->BlockSize);
-		block_header = EXT4_XATTR_BHDR(xattr_ref->block_bh);
-		block_entry = EXT4_XATTR_BFIRST(xattr_ref->block_bh);
-		ext4_xattr_set_block_header(xattr_ref);
-		block_data = (char *)block_header + block_size_rem;
-		block_size_rem -= sizeof(struct ext4_xattr_header);
+	if (needs_block) {
+		if (cow_block) {
+			struct buffer_head *bh;
+			int err = 0;
 
-		extents_mark_buffer_dirty(xattr_ref->block_bh);
+			new_block = ext4_new_meta_blocks(xattr_ref->IrpContext,
+					&xattr_ref->inode_ref->Inode,
+					ext4_inode_to_goal_block(
+						&xattr_ref->inode_ref->Inode),
+					0, NULL, &err);
+			if (err != 0) {
+				ret = err;
+				goto Finish;
+			}
+			bh = extents_bwrite(&xattr_ref->fs->sb, new_block);
+			if (!bh) {
+				ext4_free_blocks(xattr_ref->IrpContext,
+						&xattr_ref->inode_ref->Inode,
+						new_block, 1, 0);
+				ret = -ENOMEM;
+				goto Finish;
+			}
+			/* Rebuild into the private copy; the shared image
+			 * keeps its entries for the reference drop below. */
+			new_bh = bh;
+			xattr_ref->block_bh = new_bh;
+			memset(new_bh->b_data, 0, xattr_ref->fs->BlockSize);
+			block_header = EXT4_XATTR_BHDR(new_bh);
+			block_entry = EXT4_XATTR_BFIRST(new_bh);
+			ext4_xattr_set_block_header(xattr_ref);
+			block_data = (char *)block_header + block_size_rem;
+			block_size_rem -= sizeof(struct ext4_xattr_header) + sizeof(__u32);
+
+			block_modified = TRUE;
+			rebuild_block = TRUE;
+		} else {
+			if (!xattr_ref->block_loaded) {
+				ret = ext4_xattr_try_alloc_block(xattr_ref);
+				if (ret != 0)
+					goto Finish;
+			}
+			memset(xattr_ref->block_bh->b_data, 0, xattr_ref->fs->BlockSize);
+			block_header = EXT4_XATTR_BHDR(xattr_ref->block_bh);
+			block_entry = EXT4_XATTR_BFIRST(xattr_ref->block_bh);
+			ext4_xattr_set_block_header(xattr_ref);
+			block_data = (char *)block_header + block_size_rem;
+			block_size_rem -= sizeof(struct ext4_xattr_header) + sizeof(__u32);
+
+			block_modified = TRUE;
+			rebuild_block = TRUE;
+		}
 	} else {
 		/* We don't need an extra block.*/
 		if (xattr_ref->block_loaded) {
-			block_header = EXT4_XATTR_BHDR(xattr_ref->block_bh);
-			le32_add_cpu(&block_header->h_refcount, -1);
-			if (!block_header->h_refcount) {
-				ext4_xattr_try_free_block(xattr_ref);
+			if (detach_block) {
+				struct ext4_xattr_header *hdr =
+					EXT4_XATTR_BHDR(old_bh);
+				/* Drop our reference to the shared block: it
+				 * stays alive for the other sharers with one
+				 * reference less and a fresh checksum. */
+				hdr->h_refcount = cpu_to_le32(block_refs - 1);
+				ext4_xattr_block_csum_set(
+					&xattr_ref->inode_ref->Inode, old_bh);
+				ret = ext2_journal_dirty_metadata(
+					xattr_ref->IrpContext, old_bh);
+				if (ret) {
+					hdr->h_refcount =
+						cpu_to_le32(block_refs);
+					ext4_xattr_block_csum_set(
+						&xattr_ref->inode_ref->Inode,
+						old_bh);
+					goto Finish;
+				}
+				xattr_ref->inode_ref->Inode.i_file_acl = 0;
+				xattr_ref->inode_ref->Inode.i_blocks -=
+					xattr_ref->fs->BlockSize >> 9;
 				block_header = NULL;
 			} else {
-				block_entry =
-				    EXT4_XATTR_BFIRST(xattr_ref->block_bh);
-				block_data =
-				    (char *)block_header + block_size_rem;
-				block_size_rem -=
-				    sizeof(struct ext4_xattr_header);
-				xattr_ref->inode_ref->Inode.i_file_acl = 0;
-
-				xattr_ref->IsOnDiskInodeDirty = TRUE;
-				extents_mark_buffer_dirty(xattr_ref->block_bh);
+				block_header = EXT4_XATTR_BHDR(xattr_ref->block_bh);
+				ret = ext4_xattr_try_free_block(xattr_ref);
+				if (ret)
+					goto Finish;
+				block_header = NULL;
 			}
 		}
 	}
 
 	list_for_each_entry(item, &xattr_ref->ordered_list, struct ext4_xattr_item, list_node) {
 		if (item->in_inode) {
+			if (!entry || !ibody_data || EXT4_XATTR_SIZE(item->data_size) +
+			    EXT4_XATTR_LEN(item->name_len) > inode_size_rem) {
+				ret = -EIO;
+				goto Finish;
+			}
 			ibody_data = (char *)ibody_data -
 				     EXT4_XATTR_SIZE(item->data_size);
 			ext4_xattr_set_inode_entry(item, ibody_header, entry,
@@ -903,6 +1169,7 @@ static int ext4_xattr_write_to_disk(struct ext4_xattr_ref *xattr_ref)
 			ret = -ENOSPC;
 			DbgPrint("ext4_xattr.c: IMPOSSIBLE -ENOSPC AS WE DID INSPECTION!\n");
 			ASSERT(0);
+			goto Finish;
 		}
 		block_data =
 		    (char *)block_data - EXT4_XATTR_SIZE(item->data_size);
@@ -918,16 +1185,57 @@ static int ext4_xattr_write_to_disk(struct ext4_xattr_ref *xattr_ref)
 
 		block_modified = TRUE;
 	}
-	xattr_ref->dirty = FALSE;
 	if (block_modified) {
-		ext4_xattr_rehash(block_header,
-				  EXT4_XATTR_BFIRST(xattr_ref->block_bh));
-		/*ext4_xattr_block_csum_set(inode,
-					      xattr_ref->block_bh);*/
-		extents_mark_buffer_dirty(xattr_ref->block_bh);
+		if (rebuild_block)
+			ext4_xattr_rehash(block_header,
+					  EXT4_XATTR_BFIRST(xattr_ref->block_bh));
+		ext4_xattr_block_csum_set(&xattr_ref->inode_ref->Inode,
+					  xattr_ref->block_bh);
+		ret = ext2_journal_dirty_metadata(xattr_ref->IrpContext,
+					 xattr_ref->block_bh);
+		if (ret)
+			goto Finish;
+		if (cow_block) {
+			struct ext4_xattr_header *hdr = EXT4_XATTR_BHDR(old_bh);
+			/* Same transaction as the COW copy queued above: drop
+			 * our reference to the shared block, refresh its
+			 * checksum and journal it too. */
+			hdr->h_refcount = cpu_to_le32(block_refs - 1);
+			ext4_xattr_block_csum_set(&xattr_ref->inode_ref->Inode,
+						  old_bh);
+			ret = ext2_journal_dirty_metadata(xattr_ref->IrpContext,
+							  old_bh);
+			if (ret) {
+				hdr->h_refcount = cpu_to_le32(block_refs);
+				ext4_xattr_block_csum_set(
+					&xattr_ref->inode_ref->Inode, old_bh);
+				goto Finish;
+			}
+			/* The new block was counted by ext4_new_meta_blocks;
+			 * this inode loses its share of the released block. */
+			xattr_ref->inode_ref->Inode.i_file_acl = new_block;
+			xattr_ref->inode_ref->Inode.i_blocks -=
+				xattr_ref->fs->BlockSize >> 9;
+			extents_brelse(old_bh);
+			old_bh = NULL;
+		}
 	}
+	xattr_ref->dirty = FALSE;
 
 Finish:
+	if (ret && cow_block && new_bh) {
+		/* The COW copy never became this inode's block: undo the
+		 * allocation and hand the old buffer back to the reference
+		 * release path.  The poisoned transaction drops whatever
+		 * snapshots were already queued. */
+		xattr_ref->block_bh = old_bh;
+		extents_brelse(new_bh);
+		new_bh = NULL;
+		ext4_free_blocks(xattr_ref->IrpContext,
+				&xattr_ref->inode_ref->Inode, new_block, 1, 0);
+	}
+	if (block_lock)
+		ext4_xattr_block_unlock(block_lock);
 	return ret;
 }
 
@@ -982,6 +1290,9 @@ int ext4_fs_set_xattr(struct ext4_xattr_ref *ref, __u8 name_index,
 		      size_t data_size, BOOL replace)
 {
 	int ret = 0;
+	if (name_len > 255 || data_size > ref->fs->BlockSize ||
+	    (name_len && !name) || (data_size && !data))
+		return -EINVAL;
 	struct ext4_xattr_item *item =
 	    ext4_xattr_lookup_item(ref, name_index, name, name_len);
 	if (replace) {
@@ -995,7 +1306,9 @@ int ext4_fs_set_xattr(struct ext4_xattr_ref *ref, __u8 name_index,
 		if (ret != 0) {
 			goto Finish;
 		}
-		memcpy(item->data, data, data_size);
+		if (data_size)
+			memcpy(item->data, data, data_size);
+		ref->dirty = TRUE;
 	} else {
 		if (item) {
 			ret = -EEXIST;
@@ -1013,6 +1326,9 @@ int ext4_fs_set_xattr_ordered(struct ext4_xattr_ref *ref, __u8 name_index,
 	size_t data_size)
 {
 	int ret = 0;
+	if (name_len > 255 || data_size > ref->fs->BlockSize ||
+	    (name_len && !name) || (data_size && !data))
+		return -EINVAL;
 	struct ext4_xattr_item *item =
 		ext4_xattr_lookup_item(ref, name_index, name, name_len);
 	if (item) {
@@ -1063,11 +1379,16 @@ int ext4_fs_get_xattr_ref(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB fs, PEXT2_MCB 
 {
 	int rc;
 	ext4_fsblk_t xattr_block;
+	memset(ref, 0, sizeof(*ref));
+	ref->IrpContext = IrpContext;
 	xattr_block = inode_ref->Inode.i_file_acl;
 	memset(&ref->root, 0, sizeof(struct rb_root));
 	ref->ea_size = 0;
 	ref->iter_from = NULL;
 	if (xattr_block) {
+		if (xattr_block < le32_to_cpu(EXT4_SB(&fs->sb)->s_es->s_first_data_block) ||
+		    xattr_block >= ext4_blocks_count(EXT4_SB(&fs->sb)->s_es))
+			return -EIO;
 		ref->block_bh = extents_bread(&fs->sb, xattr_block);
 		if (!ref->block_bh)
 			return -EIO;
@@ -1097,6 +1418,14 @@ int ext4_fs_get_xattr_ref(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB fs, PEXT2_MCB 
 		Ext2DestroyInode(fs, ref->OnDiskInode);
 		return -EIO;
 	}
+	if (fs->InodeSize > EXT4_GOOD_OLD_INODE_SIZE &&
+	    (ref->OnDiskInode->i_extra_isize > fs->InodeSize - EXT4_GOOD_OLD_INODE_SIZE ||
+	     (ref->OnDiskInode->i_extra_isize & EXT4_XATTR_ROUND))) {
+		if (ref->block_loaded)
+			extents_brelse(ref->block_bh);
+		Ext2DestroyInode(fs, ref->OnDiskInode);
+		return -EIO;
+	}
 	ref->IsOnDiskInodeDirty = FALSE;
 
 	if (ext4_xattr_inode_space(ref) <
@@ -1104,9 +1433,9 @@ int ext4_fs_get_xattr_ref(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB fs, PEXT2_MCB 
 	   sizeof(__u32))
 		ref->inode_size_rem = 0;
 	else {
-		ref->inode_size_rem =
-			ext4_xattr_inode_space(ref) -
-			sizeof(struct ext4_xattr_ibody_header);
+			ref->inode_size_rem =
+				ext4_xattr_inode_space(ref) -
+				sizeof(struct ext4_xattr_ibody_header) - sizeof(__u32);
 	}
 
 	ref->block_size_rem =
@@ -1133,18 +1462,15 @@ int ext4_fs_put_xattr_ref(struct ext4_xattr_ref *ref)
 {
 	int ret;
 	sector_t orig_file_acl = ref->inode_ref->Inode.i_file_acl;
+	__u64 orig_blocks = ref->inode_ref->Inode.i_blocks;
 	ret = ext4_xattr_write_to_disk(ref);
-	if (ref->IsOnDiskInodeDirty) {
-		ASSERT(ref->fs->InodeSize > EXT4_GOOD_OLD_INODE_SIZE);
-
-		/* As we may do block allocation in ext4_xattr_write_to_disk */
-		if (ret)
-			ref->inode_ref->Inode.i_file_acl = orig_file_acl;
-
+	if (ref->IsOnDiskInodeDirty ||
+	    ref->inode_ref->Inode.i_file_acl != orig_file_acl ||
+	    ref->inode_ref->Inode.i_blocks != orig_blocks) {
 		if (!ret) {
 			ret = Ext2SaveInode(ref->IrpContext, ref->fs, &ref->inode_ref->Inode)
 				? 0 : -EIO;
-			if (!ret) {
+			if (!ret && ref->IsOnDiskInodeDirty) {
 				ret = Ext2SaveInodeXattr(ref->IrpContext,
 						ref->fs,
 						&ref->inode_ref->Inode,
@@ -1154,11 +1480,18 @@ int ext4_fs_put_xattr_ref(struct ext4_xattr_ref *ref)
 		}
 		ref->IsOnDiskInodeDirty = FALSE;
 	}
+	if (ret && ret != -EOPNOTSUPP && ref->IrpContext && ref->IrpContext->Handle &&
+	    !((handle_t *)ref->IrpContext->Handle)->h_err)
+		((handle_t *)ref->IrpContext->Handle)->h_err = ret;
+	if (ret && ref->IrpContext && ref->IrpContext->Handle &&
+	    ((handle_t *)ref->IrpContext->Handle)->h_err) {
+		ref->inode_ref->Inode.i_file_acl = orig_file_acl;
+		ref->inode_ref->Inode.i_blocks = orig_blocks;
+	}
 	if (ref->block_loaded) {
-		if (!ret)
-			extents_brelse(ref->block_bh);
-		else
-			extents_bforget(ref->block_bh);
+		/* Forget invalidates the shared cache entry and may submit it outside
+		 * the journal, even when this operation never modified the block. */
+		extents_brelse(ref->block_bh);
 
 		ref->block_bh = NULL;
 		ref->block_loaded = FALSE;

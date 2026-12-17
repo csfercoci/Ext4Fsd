@@ -36,7 +36,17 @@
 #define CONFIG_EXTENT_TEST
 #ifdef CONFIG_EXTENT_TEST
 
-#define ext4_mark_inode_dirty(icb, handle, n) ext3_mark_inode_dirty(icb, n)
+static int ext4_mark_inode_dirty(void *icb, handle_t *handle, struct inode *inode)
+{
+	int err;
+	if (EXT4_SB(inode->i_sb)->s_journal &&
+	    (!icb || !handle || ((PEXT2_IRP_CONTEXT)icb)->Handle != handle))
+		return -EIO;
+	err = Ext2SaveInode(icb, inode->i_sb->s_priv, inode) ? 0 : -EIO;
+	if (err && handle && !handle->h_err)
+		handle->h_err = err;
+	return err;
+}
 static inline ext4_fsblk_t ext4_inode_to_goal_block(struct inode *inode)
 {
 	PEXT2_VCB Vcb;
@@ -69,12 +79,44 @@ static ext4_fsblk_t ext4_new_meta_blocks(void *icb, handle_t *handle, struct ino
 	return block;
 }
 
-static void ext4_free_blocks(void *icb, handle_t *handle, struct inode *inode, void *fake,
+static int ext4_free_blocks(void *icb, handle_t *handle, struct inode *inode, void *fake,
 		ext4_fsblk_t block, int count, int flags)
 {
-	Ext2FreeBlock((PEXT2_IRP_CONTEXT)icb, inode->i_sb->s_priv, block, count);
-	inode->i_blocks -= count * (inode->i_sb->s_blocksize >> 9);
-	return;
+	NTSTATUS status;
+
+	/* Ext2FreeBlockEx accepts 32-bit block numbers. Never narrow a 64-bit
+	 * address or a range crossing that boundary onto unrelated blocks. */
+	if (count < 0 || block > MAXULONG ||
+	    (ULONGLONG)count > (ULONGLONG)MAXULONG + 1 - block) {
+		if (handle && !handle->h_err)
+			handle->h_err = -EINVAL;
+		return -EINVAL;
+	}
+	if (!count)
+		return 0;
+	if ((ULONGLONG)count * (inode->i_sb->s_blocksize >> 9) >
+	    inode->i_blocks) {
+		if (handle && !handle->h_err)
+			handle->h_err = -EIO;
+		return -EIO;
+	}
+
+	/* Directory and symlink data can also have journaled images. */
+	status = Ext2FreeBlockEx((PEXT2_IRP_CONTEXT)icb,
+		inode->i_sb->s_priv, (ULONG)block, (ULONG)count,
+		(flags & EXT4_FREE_BLOCKS_METADATA) != 0 ||
+		!S_ISREG(inode->i_mode) ||
+		(inode->i_flags & EXT4_JOURNAL_DATA_FL) != 0 ||
+		(EXT4_SB(inode->i_sb)->s_mount_opt & EXT4_MOUNT_DATA_FLAGS) ==
+			EXT4_MOUNT_JOURNAL_DATA);
+	if (!NT_SUCCESS(status)) {
+		int err = Ext2LinuxError(status);
+		if (handle && !handle->h_err)
+			handle->h_err = err;
+		return err;
+	}
+	inode->i_blocks -= (ULONGLONG)count * (inode->i_sb->s_blocksize >> 9);
+	return 0;
 }
 
 static inline void ext_debug(char *str, ...)
@@ -201,13 +243,12 @@ __read_extent_tree_block(const char *function, unsigned int line,
 		err = -EIO;
 		goto errout;
 	}
-	if (buffer_verified(bh))
-		return bh;
+	/* Verification depends on this inode and expected depth, not just the
+	 * physical buffer. A previous user of the block cannot validate it here. */
 	err = __ext4_ext_check(function, line, inode,
 			ext_block_hdr(bh), depth, pblk);
 	if (err)
 		goto errout;
-	set_buffer_verified(bh);
 	return bh;
 errout:
 	extents_brelse(bh);
@@ -224,6 +265,8 @@ errout:
 
 int ext4_ext_check_inode(struct inode *inode)
 {
+	if (ext_depth(inode) > 5)
+		return -EIO;
 	return ext4_ext_check(inode, ext_inode_hdr(inode), ext_depth(inode), 0);
 }
 
@@ -373,9 +416,8 @@ static int __ext4_ext_check(const char *function, unsigned int line,
 		struct ext4_extent_header *eh, int depth,
 		ext4_fsblk_t pblk)
 {
-	struct ext4_extent_tail *tail;
 	const char *error_msg;
-	int max = 0;
+	int max;
 
 	if (eh->eh_magic != EXT4_EXT_MAGIC) {
 		error_msg = "invalid magic";
@@ -385,18 +427,25 @@ static int __ext4_ext_check(const char *function, unsigned int line,
 		error_msg = "unexpected eh_depth";
 		goto corrupted;
 	}
-	if (eh->eh_max == 0) {
+	max = ext4_ext_max_entries(inode, depth);
+	if (le16_to_cpu(eh->eh_max) == 0 ||
+	    le16_to_cpu(eh->eh_max) > max) {
 		error_msg = "invalid eh_max";
 		goto corrupted;
 	}
-	if (eh->eh_entries > eh->eh_max) {
+	if (le16_to_cpu(eh->eh_entries) > le16_to_cpu(eh->eh_max)) {
 		error_msg = "invalid eh_entries";
 		goto corrupted;
 	}
+	if (depth > 0 && le16_to_cpu(eh->eh_entries) == 0) {
+		error_msg = "empty extent index";
+		goto corrupted;
+	}
 
-	tail = find_ext4_extent_tail(eh);
-	if (!ext4_extent_block_csum_verify(inode, eh)) {
-		ext_debug("Warning: extent checksum damaged?\n");
+	/* The inode-resident root has no extent-block checksum tail. */
+	if (pblk && !ext4_extent_block_csum_verify(inode, eh)) {
+		error_msg = "invalid extent checksum";
+		goto corrupted;
 	}
 
 	return 0;
@@ -617,11 +666,14 @@ ext4_find_extent(struct inode *inode, ext4_lblk_t block,
 	struct ext4_extent_header *eh;
 	struct buffer_head *bh;
 	struct ext4_ext_path *path = orig_path ? *orig_path : NULL;
-	short int depth, i, ppos = 0;
+	int depth, i, ppos = 0;
 	int ret;
 
 	eh = ext_inode_hdr(inode);
 	depth = ext_depth(inode);
+	/* Validate the inode-resident root before sizing or indexing path. */
+	if (ext4_ext_check_inode(inode))
+		return ERR_PTR(-EIO);
 
 	if (path) {
 		ext4_ext_drop_refs(path);
@@ -637,6 +689,8 @@ ext4_find_extent(struct inode *inode, ext4_lblk_t block,
 		if (unlikely(!path))
 			return ERR_PTR(-ENOMEM);
 		path[0].p_maxdepth = depth + 1;
+		if (orig_path)
+			*orig_path = path;
 	}
 	path[0].p_hdr = eh;
 	path[0].p_bh = NULL;
@@ -989,15 +1043,10 @@ cleanup:
 	if (bh)
 		extents_brelse(bh);
 
-	if (err) {
-		/* free all allocated blocks in error case */
-		for (i = 0; i < depth; i++) {
-			if (!ablocks[i])
-				continue;
-			ext4_free_blocks(icb, handle, inode, NULL, ablocks[i], 1,
-					EXT4_FREE_BLOCKS_METADATA);
-		}
-	}
+	/* A failed index insertion may already have linked these blocks. Do not
+	 * free them; discard the entire journal transaction instead. */
+	if (err && handle && !handle->h_err)
+		handle->h_err = err;
 	kfree(ablocks);
 
 	return err;
@@ -1018,6 +1067,9 @@ static int ext4_ext_grow_indepth(void *icb, handle_t *handle, struct inode *inod
 	struct buffer_head *bh;
 	ext4_fsblk_t newblock, goal = 0;
 	int err = 0;
+
+	if (ext_depth(inode) >= 5)
+		return -EOPNOTSUPP;
 
 	/* Try to prepend new index to old one */
 	if (ext_depth(inode))
@@ -1072,7 +1124,7 @@ static int ext4_ext_grow_indepth(void *icb, handle_t *handle, struct inode *inod
 			ext4_idx_pblock(EXT_FIRST_INDEX(neh)));
 
 	le16_add_cpu(&neh->eh_depth, 1);
-	ext4_mark_inode_dirty(icb, handle, inode);
+	err = ext4_mark_inode_dirty(icb, handle, inode);
 out:
 	extents_brelse(bh);
 
@@ -1542,51 +1594,6 @@ static int ext4_ext_try_to_merge_right(struct inode *inode,
 }
 
 /*
- * This function does a very simple check to see if we can collapse
- * an extent tree with a single extent tree leaf block into the inode.
- */
-static void ext4_ext_try_to_merge_up(void *icb, handle_t *handle,
-		struct inode *inode,
-		struct ext4_ext_path *path)
-{
-	size_t s;
-	unsigned max_root = ext4_ext_space_root(inode, 0);
-	ext4_fsblk_t blk;
-
-	if ((path[0].p_depth != 1) ||
-			(le16_to_cpu(path[0].p_hdr->eh_entries) != 1) ||
-			(le16_to_cpu(path[1].p_hdr->eh_entries) > max_root))
-		return;
-
-	/*
-	 * We need to modify the block allocation bitmap and the block
-	 * group descriptor to release the extent tree block.  If we
-	 * can't get the journal credits, give up.
-	 */
-	if (ext4_journal_extend(icb, handle, 2))
-		return;
-
-	/*
-	 * Copy the extent data up to the inode
-	 */
-	blk = ext4_idx_pblock(path[0].p_idx);
-	s = le16_to_cpu(path[1].p_hdr->eh_entries) *
-		sizeof(struct ext4_extent_idx);
-	s += sizeof(struct ext4_extent_header);
-
-	path[1].p_maxdepth = path[0].p_maxdepth;
-	memcpy(path[0].p_hdr, path[1].p_hdr, s);
-	path[0].p_depth = 0;
-	path[0].p_ext = EXT_FIRST_EXTENT(path[0].p_hdr) +
-		(path[1].p_ext - EXT_FIRST_EXTENT(path[1].p_hdr));
-	path[0].p_hdr->eh_max = cpu_to_le16(max_root);
-
-	extents_brelse(path[1].p_bh);
-	ext4_free_blocks(icb, handle, inode, NULL, blk, 1,
-			EXT4_FREE_BLOCKS_METADATA | EXT4_FREE_BLOCKS_FORGET);
-}
-
-/*
  * This function tries to merge the @ex extent to neighbours in the tree.
  * return 1 if merge left else 0.
  */
@@ -1598,6 +1605,8 @@ static void ext4_ext_try_to_merge(void *icb, handle_t *handle,
 	unsigned int depth;
 	int merge_done = 0;
 
+	(void)icb;
+	(void)handle;
 	depth = ext_depth(inode);
 	BUG_ON(path[depth].p_hdr == NULL);
 	eh = path[depth].p_hdr;
@@ -1608,7 +1617,8 @@ static void ext4_ext_try_to_merge(void *icb, handle_t *handle,
 	if (!merge_done)
 		(void) ext4_ext_try_to_merge_right(inode, path, ex);
 
-	ext4_ext_try_to_merge_up(icb, handle, inode, path);
+	/* Keep the extra tree level until freeing its leaf can be made atomic
+	 * with updating the inode, including nonjournal error handling. */
 }
 
 /*
@@ -1620,7 +1630,7 @@ static void ext4_ext_try_to_merge(void *icb, handle_t *handle,
 int ext4_ext_insert_extent(void *icb, handle_t *handle, struct inode *inode,
 		struct ext4_ext_path **ppath,
 		struct ext4_extent *newext,
-		int gb_flags)
+		int gb_flags, int *may_link)
 {
 	struct ext4_ext_path *path = *ppath;
 	struct ext4_extent_header *eh;
@@ -1681,6 +1691,8 @@ int ext4_ext_insert_extent(void *icb, handle_t *handle, struct inode *inode,
 					path + depth);
 			if (err)
 				return err;
+			if (may_link)
+				*may_link = 1;
 			unwritten = ext4_ext_is_unwritten(ex);
 			ex->ee_len = cpu_to_le16(ext4_ext_get_actual_len(ex)
 					+ ext4_ext_get_actual_len(newext));
@@ -1708,6 +1720,8 @@ prepend:
 			if (err)
 				return err;
 
+			if (may_link)
+				*may_link = 1;
 			unwritten = ext4_ext_is_unwritten(ex);
 			ex->ee_block = newext->ee_block;
 			ext4_ext_store_pblock(ex, ext4_ext_pblock(newext));
@@ -1759,6 +1773,7 @@ prepend:
 			ppath, newext);
 	if (err)
 		goto cleanup;
+	path = *ppath;
 	depth = ext_depth(inode);
 	eh = path[depth].p_hdr;
 
@@ -1768,6 +1783,8 @@ has_space:
 	err = ext4_ext_get_access(icb, handle, inode, path + depth);
 	if (err)
 		goto cleanup;
+	if (may_link)
+		*may_link = 1;
 
 	if (!nearex) {
 		/* there is no extent in this leaf, create first one */
@@ -1846,21 +1863,6 @@ static inline int get_default_free_blocks_flags(struct inode *inode)
 	return 0;
 }
 
-/* FIXME!! we need to try to merge to left or right after zero-out  */
-static int ext4_ext_zeroout(struct inode *inode, struct ext4_extent *ex)
-{
-	ext4_fsblk_t ee_pblock;
-	unsigned int ee_len;
-	int ret;
-
-	ee_len    = ext4_ext_get_actual_len(ex);
-	ee_pblock = ext4_ext_pblock(ex);
-
-	ret = 0;
-
-	return ret;
-}
-
 static int ext4_remove_blocks(void *icb, handle_t *handle, struct inode *inode,
 		struct ext4_extent *ex,
 		unsigned long from, unsigned long to)
@@ -1872,17 +1874,17 @@ static int ext4_remove_blocks(void *icb, handle_t *handle, struct inode *inode,
 	if (from >= ee_block && to == ee_block + ee_len - 1) {
 		/* tail removal */
 		unsigned long num = ee_block + ee_len - from;
-		unsigned long start = ee_pblock + ee_len - num;
-		ext4_free_blocks(icb, handle, inode, NULL, start, num, 0);
+		ext4_fsblk_t start = ee_pblock + ee_len - num;
+		return ext4_free_blocks(icb, handle, inode, NULL, start, num, 0);
 	} else if (from == ee_block && to < ee_block + ee_len - 1) {
 		/* head removal: free blocks [from..to], keep [to+1..end] */
 		unsigned long num = to - from + 1;
-		ext4_free_blocks(icb, handle, inode, NULL, ee_pblock, num, 0);
+		return ext4_free_blocks(icb, handle, inode, NULL, ee_pblock, num, 0);
 	} else {
 		/* middle removal: free blocks [from..to] */
 		unsigned long num = to - from + 1;
 		ext4_fsblk_t start = ee_pblock + (from - ee_block);
-		ext4_free_blocks(icb, handle, inode, NULL, start, num, 0);
+		return ext4_free_blocks(icb, handle, inode, NULL, start, num, 0);
 	}
 	return 0;
 }
@@ -1898,6 +1900,11 @@ int ext4_ext_rm_idx(void *icb, handle_t *handle, struct inode *inode,
 	int err;
 	ext4_fsblk_t leaf;
 
+	if (!EXT4_SB(inode->i_sb)->s_journal)
+		return -EOPNOTSUPP;
+	if (!icb || !handle || ((PEXT2_IRP_CONTEXT)icb)->Handle != handle)
+		return -EIO;
+
 	/* free index block */
 	path--;
 	leaf = ext4_idx_pblock(path->p_idx);
@@ -1907,15 +1914,15 @@ int ext4_ext_rm_idx(void *icb, handle_t *handle, struct inode *inode,
 	path->p_hdr->eh_entries = cpu_to_le16(le16_to_cpu(path->p_hdr->eh_entries)-1);
 	if ((err = ext4_ext_dirty(icb, handle, inode, path)))
 		return err;
-	ext4_free_blocks(icb, handle, inode, NULL, leaf, 1, 0);
-	return err;
+	return ext4_free_blocks(icb, handle, inode, NULL, leaf, 1,
+			EXT4_FREE_BLOCKS_METADATA);
 }
 
 static int
 ext4_ext_rm_leaf(void *icb, handle_t *handle, struct inode *inode,
 		struct ext4_ext_path *path, unsigned long start)
 {
-	int err = 0, correct_index = 0;
+	int err = 0, correct_index = 0, unwritten;
 	int depth = ext_depth(inode), credits;
 	struct ext4_extent_header *eh;
 	unsigned a, b, block, num;
@@ -1928,6 +1935,8 @@ ext4_ext_rm_leaf(void *icb, handle_t *handle, struct inode *inode,
 		path[depth].p_hdr = ext_block_hdr(path[depth].p_bh);
 	eh = path[depth].p_hdr;
 	BUG_ON(eh == NULL);
+	if (le16_to_cpu(eh->eh_entries) == 0)
+		return depth == 0 ? 0 : -EIO;
 
 	/* find where to start removing */
 	ex = EXT_LAST_EXTENT(eh);
@@ -1984,6 +1993,7 @@ ext4_ext_rm_leaf(void *icb, handle_t *handle, struct inode *inode,
 		if (err)
 			goto out;
 
+		unwritten = ext4_ext_is_unwritten(ex);
 		err = ext4_remove_blocks(icb, handle, inode, ex, a, b);
 		if (err)
 			goto out;
@@ -1996,11 +2006,15 @@ ext4_ext_rm_leaf(void *icb, handle_t *handle, struct inode *inode,
 
 		ex->ee_block = cpu_to_le32(block);
 		ex->ee_len = cpu_to_le16(num);
+		if (num && unwritten)
+			ext4_ext_mark_unwritten(ex);
 
 		err = ext4_ext_dirty(icb, handle, inode, path + depth);
 		if (err)
 			goto out;
 
+		if (ex == EXT_FIRST_EXTENT(eh))
+			break;
 		ex--;
 		ex_ee_block = le32_to_cpu(ex->ee_block);
 		ex_ee_len = ext4_ext_get_actual_len(ex);
@@ -2049,7 +2063,7 @@ static int ext4_split_extent_at(void *icb, handle_t *handle,
 	struct ext4_ext_path *path = *ppath;
 	ext4_fsblk_t newblock;
 	ext4_lblk_t ee_block;
-	struct ext4_extent *ex, newex, orig_ex, zero_ex;
+	struct ext4_extent *ex, newex;
 	struct ext4_extent *ex2 = NULL;
 	unsigned int ee_len, depth;
 	int err = 0;
@@ -2087,7 +2101,6 @@ static int ext4_split_extent_at(void *icb, handle_t *handle,
 	}
 
 	/* case a */
-	memcpy(&orig_ex, ex, sizeof(orig_ex));
 	ex->ee_len = cpu_to_le16(split - ee_block);
 	if (split_flag & EXT4_EXT_MARK_UNWRIT1)
 		ext4_ext_mark_unwritten(ex);
@@ -2107,53 +2120,20 @@ static int ext4_split_extent_at(void *icb, handle_t *handle,
 	if (split_flag & EXT4_EXT_MARK_UNWRIT2)
 		ext4_ext_mark_unwritten(ex2);
 
-	err = ext4_ext_insert_extent(icb, handle, inode, ppath, &newex, flags);
-	if (err == -ENOSPC && (EXT4_EXT_MAY_ZEROOUT & split_flag)) {
-		if (split_flag & (EXT4_EXT_DATA_VALID1|EXT4_EXT_DATA_VALID2)) {
-			if (split_flag & EXT4_EXT_DATA_VALID1) {
-				err = ext4_ext_zeroout(inode, ex2);
-				zero_ex.ee_block = ex2->ee_block;
-				zero_ex.ee_len = cpu_to_le16(
-						ext4_ext_get_actual_len(ex2));
-				ext4_ext_store_pblock(&zero_ex,
-						ext4_ext_pblock(ex2));
-			} else {
-				err = ext4_ext_zeroout(inode, ex);
-				zero_ex.ee_block = ex->ee_block;
-				zero_ex.ee_len = cpu_to_le16(
-						ext4_ext_get_actual_len(ex));
-				ext4_ext_store_pblock(&zero_ex,
-						ext4_ext_pblock(ex));
-			}
-		} else {
-			err = ext4_ext_zeroout(inode, &orig_ex);
-			zero_ex.ee_block = orig_ex.ee_block;
-			zero_ex.ee_len = cpu_to_le16(
-					ext4_ext_get_actual_len(&orig_ex));
-			ext4_ext_store_pblock(&zero_ex,
-					ext4_ext_pblock(&orig_ex));
-		}
-
-		if (err)
-			goto fix_extent_len;
-		/* update the extent length and mark as initialized */
-		ex->ee_len = cpu_to_le16(ee_len);
-		ext4_ext_try_to_merge(icb, handle, inode, path, ex);
-		err = ext4_ext_dirty(icb, handle, inode, path + path->p_depth);
-		if (err)
-			goto fix_extent_len;
-
-		goto out;
-	} else if (err)
+	err = ext4_ext_insert_extent(icb, handle, inode, ppath, &newex, flags, NULL);
+	if (err)
 		goto fix_extent_len;
+	path = *ppath;
 
 out:
 	ext4_ext_show_leaf(inode, path);
 	return err;
 
 fix_extent_len:
-	ex->ee_len = orig_ex.ee_len;
-	ext4_ext_dirty(icb, handle, inode, path + path->p_depth);
+	/* Insertion may have replaced the path and linked the split extent;
+	 * neither the saved pointer nor an in-place rollback is reliable. */
+	if (handle && !handle->h_err)
+		handle->h_err = err;
 	return err;
 }
 
@@ -2177,18 +2157,21 @@ ext4_ext_more_to_rm(struct ext4_ext_path *path)
 	return 1;
 }
 
-int ext4_ext_remove_space(void *icb, struct inode *inode, unsigned long start)
+int ext4_ext_remove_space(void *icb, handle_t *handle, struct inode *inode, unsigned long start)
 {
 	struct super_block *sb = inode->i_sb;
 	int depth = ext_depth(inode);
 	struct ext4_ext_path *path;
-	handle_t *handle = NULL;
 	int i = 0, err = 0;
 
-	/* probably first extent we're gonna free will be last in block */
-	/*handle = ext4_journal_start(inode, depth + 1);*/
-	/*if (IS_ERR(icb, handle))*/
-	/*return PTR_ERR(icb, handle);*/
+	if (!EXT4_SB(sb)->s_journal)
+		return -EOPNOTSUPP;
+	if (!icb || !handle || ((PEXT2_IRP_CONTEXT)icb)->Handle != handle)
+		return -EIO;
+	/* ext4 extent trees are limited to five index levels. Validate the
+	 * root before using its on-disk depth to size the path allocation. */
+	if (depth > 5 || ext4_ext_check_inode(inode))
+		return -EIO;
 
 	/*
 	 * we start scanning from right side freeing all the blocks
@@ -2196,15 +2179,10 @@ int ext4_ext_remove_space(void *icb, struct inode *inode, unsigned long start)
 	 */
 	path = kmalloc(sizeof(struct ext4_ext_path) * (depth + 1), GFP_KERNEL);
 	if (path == NULL) {
-		ext4_journal_stop(icb, handle);
 		return -ENOMEM;
 	}
 	memset(path, 0, sizeof(struct ext4_ext_path) * (depth + 1));
 	path[0].p_hdr = ext_inode_hdr(inode);
-	if (ext4_ext_check_inode(inode)) {
-		err = -EIO;
-		goto out;
-	}
 	path[0].p_depth = depth;
 
 	while (i >= 0 && err == 0) {
@@ -2264,7 +2242,7 @@ int ext4_ext_remove_space(void *icb, struct inode *inode, unsigned long start)
 	}
 
 	/* TODO: flexible tree reduction should be here */
-	if (path->p_hdr->eh_entries == 0) {
+	if (!err && path->p_hdr->eh_entries == 0) {
 		/*
 		 * truncate to zero freed all the tree
 		 * so, we need to correct eh_depth
@@ -2277,13 +2255,12 @@ int ext4_ext_remove_space(void *icb, struct inode *inode, unsigned long start)
 			err = ext4_ext_dirty(icb, handle, inode, path);
 		}
 	}
-out:
 	if (path) {
 		ext4_ext_drop_refs(path);
 		kfree(path);
 	}
-	ext4_journal_stop(icb, handle);
-
+	if (!err && handle && handle->h_err)
+		err = handle->h_err;
 	return err;
 }
 
@@ -2291,13 +2268,17 @@ int ext4_ext_tree_init(void *icb, handle_t *handle, struct inode *inode)
 {
 	struct ext4_extent_header *eh;
 
+	if (!EXT4_SB(inode->i_sb)->s_journal)
+		return -EOPNOTSUPP;
+	if (!icb || !handle || ((PEXT2_IRP_CONTEXT)icb)->Handle != handle)
+		return -EIO;
+
 	eh = ext_inode_hdr(inode);
 	eh->eh_depth = 0;
 	eh->eh_entries = 0;
 	eh->eh_magic = cpu_to_le16(EXT4_EXT_MAGIC);
 	eh->eh_max = cpu_to_le16(ext4_ext_space_root(inode, 0));
-	ext4_mark_inode_dirty(icb, handle, inode);
-	return 0;
+	return ext4_mark_inode_dirty(icb, handle, inode);
 }
 
 /*
@@ -2358,9 +2339,16 @@ int ext4_ext_get_blocks(void *icb, handle_t *handle, struct inode *inode, ext4_f
 {
 	struct ext4_ext_path *path = NULL;
 	struct ext4_extent newex, *ex;
-	int goal, err = 0, depth;
+	int goal, err = 0, depth, may_link = 0;
 	unsigned long allocated = 0;
 	ext4_fsblk_t next, newblock;
+
+	if (create) {
+		if (!EXT4_SB(inode->i_sb)->s_journal)
+			return -EOPNOTSUPP;
+		if (!icb || !handle || ((PEXT2_IRP_CONTEXT)icb)->Handle != handle)
+			return -EIO;
+	}
 
 	clear_buffer_new(bh_result);
 	/*mutex_lock(&ext4_I(inode)->truncate_mutex);*/
@@ -2380,7 +2368,10 @@ int ext4_ext_get_blocks(void *icb, handle_t *handle, struct inode *inode, ext4_f
 	 * this situations is possible, though, _during_ tree modification
 	 * this is why assert can't be put in ext4_ext_find_extent()
 	 */
-	BUG_ON(path[depth].p_ext == NULL && depth != 0);
+	if (path[depth].p_ext == NULL && depth != 0) {
+		err = -EIO;
+		goto out2;
+	}
 
 	if ((ex = path[depth].p_ext)) {
 		ext4_lblk_t ee_block = le32_to_cpu(ex->ee_block);
@@ -2450,16 +2441,23 @@ int ext4_ext_get_blocks(void *icb, handle_t *handle, struct inode *inode, ext4_f
 		ext4_ext_mark_unwritten(&newex);
 	}
 	err = ext4_ext_insert_extent(icb, handle, inode, &path, &newex,
-                                 flags & EXT4_GET_BLOCKS_PRE_IO);
+	                                 flags & EXT4_GET_BLOCKS_PRE_IO, &may_link);
 
 	if (err) {
-		/* free data blocks we just allocated */
-		ext4_free_blocks(icb, handle, inode, NULL, ext4_ext_pblock(&newex),
-				le16_to_cpu(newex.ee_len), get_default_free_blocks_flags(inode));
+		/* The new extent may already be reachable despite the error. */
+		if (!may_link && !handle->h_err)
+			ext4_free_blocks(icb, handle, inode, NULL,
+					ext4_ext_pblock(&newex),
+					ext4_ext_get_actual_len(&newex),
+					get_default_free_blocks_flags(inode));
+		if (!handle->h_err)
+			handle->h_err = err;
 		goto out2;
 	}
 	
-	ext4_mark_inode_dirty(icb, handle, inode);
+	err = ext4_mark_inode_dirty(icb, handle, inode);
+	if (err)
+		goto out2;
 
 	/* previous routine could use block we allocated */
 	if (ext4_ext_is_unwritten(&newex))
@@ -2484,16 +2482,20 @@ out2:
 	}
 	/*mutex_unlock(&ext4_I(inode)->truncate_mutex);*/
 
+	if (err && create && handle && !handle->h_err)
+		handle->h_err = err;
+	if (!err && handle && handle->h_err)
+		err = handle->h_err;
 	return err ? err : allocated;
 }
 
-int ext4_ext_truncate(void *icb, struct inode *inode, unsigned long start)
+int ext4_ext_truncate(void *icb, handle_t *handle, struct inode *inode, unsigned long start)
 {
-    int ret = ext4_ext_remove_space(icb, inode, start);
+    int ret = ext4_ext_remove_space(icb, handle, inode, start);
 
 	/* Save modifications on i_blocks field of the inode. */
 	if (!ret)
-		ret = ext4_mark_inode_dirty(icb, NULL, inode);
+		ret = ext4_mark_inode_dirty(icb, handle, inode);
 
 	return ret;
 }

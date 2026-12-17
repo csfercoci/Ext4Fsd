@@ -309,8 +309,10 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
                 }
 
                 /* purge cache if all remaining openings are non-cached */
-                if (Fcb->NonCachedOpenCount > 0 ||
-                    IsFlagOn(Fcb->Flags, FCB_DELETE_PENDING)) {
+                if ((Fcb->NonCachedOpenCount > 0 ||
+                     IsFlagOn(Fcb->Flags, FCB_DELETE_PENDING)) &&
+                    (IsVcbReadOnly(Vcb) && !Ext2JournalAborted(Vcb) ||
+                     NT_SUCCESS(FlushStatus.Status))) {
                     if (ExAcquireResourceExclusiveLite(&(Fcb->PagingIoResource), TRUE)) {
                         ExReleaseResourceLite(&(Fcb->PagingIoResource));
                     }

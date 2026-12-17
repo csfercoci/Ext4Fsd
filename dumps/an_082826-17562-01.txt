@@ -1,0 +1,186 @@
+Opened log file 'C:\dev\Ext4Fsd\dumps\an_082826-17562-01.txt'
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.016 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.015 seconds
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\082826-17562-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff801`eb600000 PsLoadedModuleList = 0xfffff801`ec4f5470
+Debug session time: Fri Aug 28 04:28:59.384 2026 (UTC + 2:00)
+System Uptime: 3 days 5:43:55.937
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+......................
+Loading User Symbols
+
+Loading unloaded module list
+..................................................
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+For analysis of this file, run !analyze -v
+11: kd> .reload /f; !analyze -v; kv 50; lmvm Ext2Fsd; q
+Loading Kernel Symbols
+..Unable to load image kdcom.dll, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for kdcom.dll
+..
+
+Press ctrl-c (cdb, kd, ntsd) or ctrl-break (windbg) to abort symbol loads that take too long.
+Run !sym noisy before .reload to track down problems loading symbols.
+
+.........Unable to load image clipsp.sys, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for clipsp.sys
+................Unable to load image lxss.sys, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for lxss.sys
+.Unable to load image LXCORE.SYS, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for LXCORE.SYS
+.

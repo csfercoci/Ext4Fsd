@@ -180,12 +180,12 @@ Ext2PnpQueryRemove (
             VcbAcquired = FALSE;
         }
 
-        DEBUG(DL_PNP, ("Ext2PnpQueryRemove: Ext2PurgeVolume ...\n"));
-        Ext2PurgeVolume(Vcb, TRUE);
-
         if (!NT_SUCCESS(Status)) {
             __leave;
         }
+
+        DEBUG(DL_PNP, ("Ext2PnpQueryRemove: Ext2PurgeVolume ...\n"));
+        Ext2PurgeVolume(Vcb, TRUE);
 
         IoCopyCurrentIrpStackLocationToNext(IrpContext->Irp);
 

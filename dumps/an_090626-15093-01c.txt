@@ -1,0 +1,306 @@
+Opened log file 'C:\dev\Ext4Fsd\dumps\an_090626-15093-01c.txt'
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.000 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.016 seconds
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\090626-15093-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: TriageDumpDataExtArray.HeaderSize is 0
+WARNING: Failed to read dump data exension data
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff804`b0400000 PsLoadedModuleList = 0xfffff804`b12f53d0
+Debug session time: Sun Sep  6 16:22:11.832 2026 (UTC + 2:00)
+System Uptime: 0 days 0:43:49.827
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+........................
+Loading User Symbols
+
+Loading unloaded module list
+...................................
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+For analysis of this file, run !analyze -v
+9: kd> .reload /f Ext2Fsd.sys; uf Ext2Fsd!Ext2TakePendingJournalHandle; uf Ext2Fsd!Ext2KjournaldThread; ln fffff804b071404f; r; .exr ffffcc0737367208; q
+Ext2Fsd!Ext2TakePendingJournalHandle:
+fffff804`460a6f20 4889542410      mov     qword ptr [rsp+10h],rdx
+fffff804`460a6f25 48894c2408      mov     qword ptr [rsp+8],rcx
+fffff804`460a6f2a 4883ec38        sub     rsp,38h
+fffff804`460a6f2e 488b442448      mov     rax,qword ptr [rsp+48h]
+fffff804`460a6f33 48057c010000    add     rax,17Ch
+fffff804`460a6f39 488bc8          mov     rcx,rax
+fffff804`460a6f3c ff150e540300    call    qword ptr [Ext2Fsd!_imp_ExAcquireFastMutex (fffff804`460dc350)]
+fffff804`460a6f42 488b442440      mov     rax,qword ptr [rsp+40h]
+fffff804`460a6f47 488b8050080000  mov     rax,qword ptr [rax+850h]
+fffff804`460a6f4e 4889442420      mov     qword ptr [rsp+20h],rax
+fffff804`460a6f53 48837c242000    cmp     qword ptr [rsp+20h],0
+fffff804`460a6f59 745f            je      Ext2Fsd!Ext2TakePendingJournalHandle+0x9a (fffff804`460a6fba)
+
+Ext2Fsd!Ext2TakePendingJournalHandle+0x3b:
+fffff804`460a6f5b 488b442440      mov     rax,qword ptr [rsp+40h]
+fffff804`460a6f60 488b4c2420      mov     rcx,qword ptr [rsp+20h]
+fffff804`460a6f65 488b8948100000  mov     rcx,qword ptr [rcx+1048h]
+fffff804`460a6f6c 48898850080000  mov     qword ptr [rax+850h],rcx
+fffff804`460a6f73 488b442440      mov     rax,qword ptr [rsp+40h]
+fffff804`460a6f78 4883b85008000000 cmp     qword ptr [rax+850h],0
+fffff804`460a6f80 7510            jne     Ext2Fsd!Ext2TakePendingJournalHandle+0x72 (fffff804`460a6f92)
+
+Ext2Fsd!Ext2TakePendingJournalHandle+0x62:
+fffff804`460a6f82 488b442440      mov     rax,qword ptr [rsp+40h]
+fffff804`460a6f87 48c7805808000000000000 mov qword ptr [rax+858h],0
+
+Ext2Fsd!Ext2TakePendingJournalHandle+0x72:
+fffff804`460a6f92 488b442420      mov     rax,qword ptr [rsp+20h]
+fffff804`460a6f97 48c7804810000000000000 mov qword ptr [rax+1048h],0
+fffff804`460a6fa2 488b442440      mov     rax,qword ptr [rsp+40h]
+fffff804`460a6fa7 8b8060080000    mov     eax,dword ptr [rax+860h]
+fffff804`460a6fad ffc0            inc     eax
+fffff804`460a6faf 488b4c2440      mov     rcx,qword ptr [rsp+40h]
+fffff804`460a6fb4 898160080000    mov     dword ptr [rcx+860h],eax
+
+Ext2Fsd!Ext2TakePendingJournalHandle+0x9a:
+fffff804`460a6fba 488b442448      mov     rax,qword ptr [rsp+48h]
+fffff804`460a6fbf 48057c010000    add     rax,17Ch
+fffff804`460a6fc5 488bc8          mov     rcx,rax
+fffff804`460a6fc8 ff158a530300    call    qword ptr [Ext2Fsd!_imp_ExReleaseFastMutex (fffff804`460dc358)]
+fffff804`460a6fce 488b442420      mov     rax,qword ptr [rsp+20h]
+fffff804`460a6fd3 4883c438        add     rsp,38h
+fffff804`460a6fd7 c3              ret
+Ext2Fsd!Ext2KjournaldThread:
+fffff804`460a6920 48894c2408      mov     qword ptr [rsp+8],rcx
+fffff804`460a6925 4883ec78        sub     rsp,78h
+fffff804`460a6929 488b842480000000 mov     rax,qword ptr [rsp+80h]
+fffff804`460a6931 4889442438      mov     qword ptr [rsp+38h],rax
+fffff804`460a6936 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a693b 480510070000    add     rax,710h
+fffff804`460a6941 488bc8          mov     rcx,rax
+fffff804`460a6944 e887e2fdff      call    Ext2Fsd!EXT4_SB (fffff804`46084bd0)
+fffff804`460a6949 488b80cc000000  mov     rax,qword ptr [rax+0CCh]
+fffff804`460a6950 4889442440      mov     qword ptr [rsp+40h],rax
+fffff804`460a6955 48837c244000    cmp     qword ptr [rsp+40h],0
+fffff804`460a695b 750c            jne     Ext2Fsd!Ext2KjournaldThread+0x49 (fffff804`460a6969)
+
+Ext2Fsd!Ext2KjournaldThread+0x3d:
+fffff804`460a695d b9010000c0      mov     ecx,0C0000001h
+fffff804`460a6962 ff15005a0300    call    qword ptr [Ext2Fsd!_imp_PsTerminateSystemThread (fffff804`460dc368)]
+fffff804`460a6968 90              nop
+
+Ext2Fsd!Ext2KjournaldThread+0x49:
+fffff804`460a6969 48c7442458001f0afa mov   qword ptr [rsp+58h],0FFFFFFFFFA0A1F00h
+fffff804`460a6972 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6977 480588080000    add     rax,888h
+fffff804`460a697d 4533c0          xor     r8d,r8d
+fffff804`460a6980 33d2            xor     edx,edx
+fffff804`460a6982 488bc8          mov     rcx,rax
+fffff804`460a6985 ff1595560300    call    qword ptr [Ext2Fsd!_imp_KeSetEvent (fffff804`460dc020)]
+fffff804`460a698b 90              nop
+
+Ext2Fsd!Ext2KjournaldThread+0x6c:
+fffff804`460a698c 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6991 0fb680a0080000  movzx   eax,byte ptr [rax+8A0h]
+fffff804`460a6998 85c0            test    eax,eax
+fffff804`460a699a 0f856e010000    jne     Ext2Fsd!Ext2KjournaldThread+0x1ee (fffff804`460a6b0e)
+
+Ext2Fsd!Ext2KjournaldThread+0x80:
+fffff804`460a69a0 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a69a5 480570080000    add     rax,870h
+fffff804`460a69ab 488d4c2458      lea     rcx,[rsp+58h]
+fffff804`460a69b0 48894c2420      mov     qword ptr [rsp+20h],rcx
+fffff804`460a69b5 4533c9          xor     r9d,r9d
+fffff804`460a69b8 4533c0          xor     r8d,r8d
+fffff804`460a69bb 33d2            xor     edx,edx
+fffff804`460a69bd 488bc8          mov     rcx,rax
+fffff804`460a69c0 ff1562560300    call    qword ptr [Ext2Fsd!_imp_KeWaitForSingleObject (fffff804`460dc028)]
+fffff804`460a69c6 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a69cb 480570080000    add     rax,870h
+fffff804`460a69d1 488bc8          mov     rcx,rax
+fffff804`460a69d4 ff153e560300    call    qword ptr [Ext2Fsd!_imp_KeClearEvent (fffff804`460dc018)]
+fffff804`460a69da 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a69df 0fb680a0080000  movzx   eax,byte ptr [rax+8A0h]
+fffff804`460a69e6 85c0            test    eax,eax
+fffff804`460a69e8 7405            je      Ext2Fsd!Ext2KjournaldThread+0xcf (fffff804`460a69ef)
+
+Ext2Fsd!Ext2KjournaldThread+0xca:
+fffff804`460a69ea e91f010000      jmp     Ext2Fsd!Ext2KjournaldThread+0x1ee (fffff804`460a6b0e)
+
+Ext2Fsd!Ext2KjournaldThread+0xcf:
+fffff804`460a69ef 488b542440      mov     rdx,qword ptr [rsp+40h]
+fffff804`460a69f4 488b4c2438      mov     rcx,qword ptr [rsp+38h]
+fffff804`460a69f9 e822050000      call    Ext2Fsd!Ext2TakePendingJournalHandle (fffff804`460a6f20)
+fffff804`460a69fe 4889442448      mov     qword ptr [rsp+48h],rax
+fffff804`460a6a03 48837c244800    cmp     qword ptr [rsp+48h],0
+fffff804`460a6a09 0f84fa000000    je      Ext2Fsd!Ext2KjournaldThread+0x1e9 (fffff804`460a6b09)
+
+Ext2Fsd!Ext2KjournaldThread+0xef:
+fffff804`460a6a0f 4c8d4c2434      lea     r9,[rsp+34h]
+fffff804`460a6a14 4c8b442448      mov     r8,qword ptr [rsp+48h]
+fffff804`460a6a19 488b542440      mov     rdx,qword ptr [rsp+40h]
+fffff804`460a6a1e 488b4c2438      mov     rcx,qword ptr [rsp+38h]
+fffff804`460a6a23 e888f1ffff      call    Ext2Fsd!Ext2CommitPendingJournalHandle (fffff804`460a5bb0)
+fffff804`460a6a28 88442430        mov     byte ptr [rsp+30h],al
+fffff804`460a6a2c 837c243400      cmp     dword ptr [rsp+34h],0
+fffff804`460a6a31 7411            je      Ext2Fsd!Ext2KjournaldThread+0x124 (fffff804`460a6a44)
+
+Ext2Fsd!Ext2KjournaldThread+0x113:
+fffff804`460a6a33 8b542434        mov     edx,dword ptr [rsp+34h]
+fffff804`460a6a37 488d0d82140300  lea     rcx,[Ext2Fsd! ?? ::FNODOBFM::`string' (fffff804`460d7ec0)]
+fffff804`460a6a3e e8196b0200      call    Ext2Fsd!DbgPrint (fffff804`460cd55c)
+fffff804`460a6a43 90              nop
+
+Ext2Fsd!Ext2KjournaldThread+0x124:
+fffff804`460a6a44 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6a49 480530090000    add     rax,930h
+fffff804`460a6a4f 8b4c2434        mov     ecx,dword ptr [rsp+34h]
+fffff804`460a6a53 8708            xchg    ecx,dword ptr [rax]
+fffff804`460a6a55 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6a5a 48052c090000    add     rax,92Ch
+fffff804`460a6a60 f0ff00          lock inc dword ptr [rax]
+fffff804`460a6a63 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6a68 480588080000    add     rax,888h
+fffff804`460a6a6e 4533c0          xor     r8d,r8d
+fffff804`460a6a71 33d2            xor     edx,edx
+fffff804`460a6a73 488bc8          mov     rcx,rax
+fffff804`460a6a76 ff15a4550300    call    qword ptr [Ext2Fsd!_imp_KeSetEvent (fffff804`460dc020)]
+fffff804`460a6a7c 0fb6442430      movzx   eax,byte ptr [rsp+30h]
+fffff804`460a6a81 85c0            test    eax,eax
+fffff804`460a6a83 757f            jne     Ext2Fsd!Ext2KjournaldThread+0x1e4 (fffff804`460a6b04)
+
+Ext2Fsd!Ext2KjournaldThread+0x165:
+fffff804`460a6a85 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6a8a 0fb680a0080000  movzx   eax,byte ptr [rax+8A0h]
+fffff804`460a6a91 85c0            test    eax,eax
+fffff804`460a6a93 7402            je      Ext2Fsd!Ext2KjournaldThread+0x177 (fffff804`460a6a97)
+
+Ext2Fsd!Ext2KjournaldThread+0x175:
+fffff804`460a6a95 eb72            jmp     Ext2Fsd!Ext2KjournaldThread+0x1e9 (fffff804`460a6b09)
+
+Ext2Fsd!Ext2KjournaldThread+0x177:
+fffff804`460a6a97 488b4c2440      mov     rcx,qword ptr [rsp+40h]
+fffff804`460a6a9c e80f110000      call    Ext2Fsd!is_journal_aborted (fffff804`460a7bb0)
+fffff804`460a6aa1 85c0            test    eax,eax
+fffff804`460a6aa3 7405            je      Ext2Fsd!Ext2KjournaldThread+0x18a (fffff804`460a6aaa)
+
+Ext2Fsd!Ext2KjournaldThread+0x185:
+fffff804`460a6aa5 e945ffffff      jmp     Ext2Fsd!Ext2KjournaldThread+0xcf (fffff804`460a69ef)
+
+Ext2Fsd!Ext2KjournaldThread+0x18a:
+fffff804`460a6aaa 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6aaf 480528090000    add     rax,928h
+fffff804`460a6ab5 b901000000      mov     ecx,1
+fffff804`460a6aba 4889442450      mov     qword ptr [rsp+50h],rax
+fffff804`460a6abf 33c0            xor     eax,eax
+fffff804`460a6ac1 488b542450      mov     rdx,qword ptr [rsp+50h]
+fffff804`460a6ac6 488b542450      mov     rdx,qword ptr [rsp+50h]
+fffff804`460a6acb f00fb10a        lock cmpxchg dword ptr [rdx],ecx
+fffff804`460a6acf 85c0            test    eax,eax
+fffff804`460a6ad1 752f            jne     Ext2Fsd!Ext2KjournaldThread+0x1e2 (fffff804`460a6b02)
+
+Ext2Fsd!Ext2KjournaldThread+0x1b3:
+fffff804`460a6ad3 48c7442460800f05fd mov   qword ptr [rsp+60h],0FFFFFFFFFD050F80h
+fffff804`460a6adc 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6ae1 4805e8080000    add     rax,8E8h
+fffff804`460a6ae7 488b4c2438      mov     rcx,qword ptr [rsp+38h]
+fffff804`460a6aec 4881c1a8080000  add     rcx,8A8h
+fffff804`460a6af3 4c8bc0          mov     r8,rax
+fffff804`460a6af6 488b542460      mov     rdx,qword ptr [rsp+60h]
+fffff804`460a6afb ff1547580300    call    qword ptr [Ext2Fsd!_imp_KeSetTimer (fffff804`460dc348)]
+fffff804`460a6b01 90              nop
+
+Ext2Fsd!Ext2KjournaldThread+0x1e2:
+fffff804`460a6b02 eb05            jmp     Ext2Fsd!Ext2KjournaldThread+0x1e9 (fffff804`460a6b09)
+
+Ext2Fsd!Ext2KjournaldThread+0x1e4:
+fffff804`460a6b04 e9e6feffff      jmp     Ext2Fsd!Ext2KjournaldThread+0xcf (fffff804`460a69ef)
+
+Ext2Fsd!Ext2KjournaldThread+0x1e9:
+fffff804`460a6b09 e97efeffff      jmp     Ext2Fsd!Ext2KjournaldThread+0x6c (fffff804`460a698c)
+
+Ext2Fsd!Ext2KjournaldThread+0x1ee:
+fffff804`460a6b0e 488b442438      mov     rax,qword ptr [rsp+38h]
+fffff804`460a6b13 480588080000    add     rax,888h
+fffff804`460a6b19 4533c0          xor     r8d,r8d
+fffff804`460a6b1c 33d2            xor     edx,edx
+fffff804`460a6b1e 488bc8          mov     rcx,rax
+fffff804`460a6b21 ff15f9540300    call    qword ptr [Ext2Fsd!_imp_KeSetEvent (fffff804`460dc020)]
+fffff804`460a6b27 33c9            xor     ecx,ecx
+fffff804`460a6b29 ff1539580300    call    qword ptr [Ext2Fsd!_imp_PsTerminateSystemThread (fffff804`460dc368)]
+fffff804`460a6b2f 90              nop
+fffff804`460a6b30 4883c478        add     rsp,78h
+fffff804`460a6b34 c3              ret
+(fffff804`b0713fb0)   nt!ExReleaseFastMutex+0x9f   |  (fffff804`b0714280)   nt!KiAcquireKobjectLockSafe
+rax=0000000000000002 rbx=ffffb589187cbbdc rcx=ffffb589187cbbf4
+rdx=0000000000000000 rsi=187cbc0000000000 rdi=0000000000000000
+rip=fffff804b071404f rsp=ffffcc0737367440 rbp=0000000000000000
+ r8=0000000000000000  r9=0000000000000082 r10=0000000000000000
+r11=fffff804b0400000 r12=0000000000000001 r13=0000000000000008
+r14=ffffb589187cbbfc r15=ffffa08071ca2180
+iopl=0         nv up ei pl nz ac pe cy
+cs=0010  ss=0018  ds=002b  es=002b  fs=0053  gs=002b             efl=00050213
+nt!ExReleaseFastMutex+0x9f:
+fffff804`b071404f 488b16          mov     rdx,qword ptr [rsi] ds:002b:187cbc00`00000000=????????????????
+ExceptionAddress: fffff804b071404f (nt!ExReleaseFastMutex+0x000000000000009f)
+   ExceptionCode: c0000005 (Access violation)
+  ExceptionFlags: 00000000
+NumberParameters: 2
+   Parameter[0]: 0000000000000000
+   Parameter[1]: ffffffffffffffff
+Attempt to read from address ffffffffffffffff
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'

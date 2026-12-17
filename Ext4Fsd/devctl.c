@@ -145,104 +145,9 @@ Ext2DeviceControlNormal (IN PEXT2_IRP_CONTEXT IrpContext)
 NTSTATUS
 Ext2PrepareToUnload (IN PEXT2_IRP_CONTEXT IrpContext)
 {
-    PDEVICE_OBJECT  DeviceObject;
-    NTSTATUS        Status = STATUS_UNSUCCESSFUL;
-    BOOLEAN         GlobalDataResourceAcquired = FALSE;
-
-    __try {
-
-        ASSERT(IrpContext != NULL);
-
-        ASSERT((IrpContext->Identifier.Type == EXT2ICX) &&
-               (IrpContext->Identifier.Size == sizeof(EXT2_IRP_CONTEXT)));
-
-        DeviceObject = IrpContext->DeviceObject;
-
-        if (IsExt2FsDevice(DeviceObject)) {
-            Status = STATUS_INVALID_DEVICE_REQUEST;
-            __leave;
-        }
-
-        ExAcquireResourceExclusiveLite(
-            &Ext2Global->Resource,
-            TRUE );
-
-        GlobalDataResourceAcquired = TRUE;
-
-        if (FlagOn(Ext2Global->Flags, EXT2_UNLOAD_PENDING)) {
-            DEBUG(DL_ERR, ( "Ext2PrepareUnload:  Already ready to unload.\n"));
-
-            Status = STATUS_ACCESS_DENIED;
-
-            __leave;
-        }
-
-        {
-            PEXT2_VCB               Vcb;
-            PLIST_ENTRY             ListEntry;
-
-            /*
-             * Destroy ALL mounted volumes, not just those with
-             * VCB_DISMOUNT_PENDING.  For service stop (net stop / sc stop),
-             * the user expects the driver to unload even if volumes are
-             * still mounted — we flush and tear them down forcefully.
-             *
-             * We do NOT hold Vcb->MainResource across the flush calls:
-             * Ext2FlushFiles acquires Fcb->MainResource internally, and
-             * a thread holding Fcb->MainResource while waiting for
-             * Vcb->MainResource would deadlock ABBA.  We hold
-             * Ext2Global->Resource to prevent new VCB creation while
-             * we iterate.
-             *
-             * We snapshot the head of the list before each iteration
-             * because Ext2RemoveVcb removes the VCB from the list.
-             */
-            while (!IsListEmpty(&(Ext2Global->VcbList))) {
-
-                ListEntry = Ext2Global->VcbList.Flink;
-                Vcb = CONTAINING_RECORD(ListEntry, EXT2_VCB, Next);
-
-                /* Flush all pending file data and journal commits */
-                Ext2FlushFiles(NULL, Vcb, FALSE);
-                Ext2FlushVolume(NULL, Vcb, FALSE);
-                CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
-
-                Ext2RemoveVcb(Vcb);
-                Ext2ClearVpbFlag(Vcb->Vpb, VPB_MOUNTED);
-
-                Ext2DestroyVcb(Vcb);
-            }
-        }
-
-        if (!IsListEmpty(&(Ext2Global->VcbList))) {
-
-            DEBUG(DL_ERR, ( "Ext2PrepareUnload:  Mounted volumes exists.\n"));
-
-            Status = STATUS_ACCESS_DENIED;
-
-            __leave;
-        }
-
-        IoUnregisterFileSystem(Ext2Global->DiskdevObject);
-        IoUnregisterFileSystem(Ext2Global->CdromdevObject);
-        Ext2Global->DriverObject->DriverUnload = DriverUnload;
-        SetLongFlag(Ext2Global->Flags ,EXT2_UNLOAD_PENDING);
-        Status = STATUS_SUCCESS;
-
-        DEBUG(DL_INF, ( "Ext2PrepareToUnload: Driver is ready to unload.\n"));
-
-    } __finally {
-
-        if (GlobalDataResourceAcquired) {
-            ExReleaseResourceLite(&Ext2Global->Resource);
-        }
-
-        if (!IrpContext->ExceptionInProgress) {
-            Ext2CompleteIrpContext(IrpContext, Status);
-        }
-    }
-
-    return Status;
+    /* Keep this IOCTL from re-enabling the unsafe runtime unload path. */
+    Ext2CompleteIrpContext(IrpContext, STATUS_NOT_SUPPORTED);
+    return STATUS_NOT_SUPPORTED;
 }
 
 #endif
@@ -315,6 +220,38 @@ Ext2ProcessGlobalProperty(
         ExAcquireResourceExclusiveLite(&Ext2Global->Resource, TRUE);
         GlobalDataResourceAcquired = TRUE;
 
+        /* Runtime global write-policy transitions are unsafe while a mount
+         * may be initializing outside VcbList. Reject them before modifying
+         * any property fields until mount admission is synchronized. */
+        if (!!Property->bReadonly ==
+                !!IsFlagOn(Ext2Global->Flags, EXT2_SUPPORT_WRITING) ||
+            (!Property->bReadonly &&
+             !!Property->bExt3Writable !=
+                !!IsFlagOn(Ext2Global->Flags, EXT3_FORCE_WRITING))) {
+            Status = STATUS_NOT_SUPPORTED;
+            __leave;
+        }
+
+        {
+            PLIST_ENTRY Entry;
+            for (Entry = Ext2Global->VcbList.Flink;
+                 Entry != &Ext2Global->VcbList; Entry = Entry->Flink) {
+                PEXT2_VCB MountedVcb = CONTAINING_RECORD(Entry, EXT2_VCB, Next);
+                BOOLEAN desired = Property->bReadonly ||
+                    (MountedVcb->IsExt3fs && !MountedVcb->IsExt4fs &&
+                     !Property->bExt3Writable);
+                if (IsMounted(MountedVcb) &&
+                    !!desired != !!IsVcbReadOnly(MountedVcb)) {
+                    Status = STATUS_NOT_SUPPORTED;
+                    __leave;
+                }
+                if (!desired) {
+                    Status = Ext2JournalAbortStatus(MountedVcb);
+                    if (!NT_SUCCESS(Status))
+                        __leave;
+                }
+            }
+        }
 
         switch (Property->Command) {
 
@@ -363,9 +300,9 @@ Ext2ProcessGlobalProperty(
                     PEXT2_VCB Vcb = CONTAINING_RECORD(ListEntry, EXT2_VCB, Next);
                     ListEntry = ListEntry->Flink;
 
-                    if (Vcb->IsExt3fs || Vcb->IsExt4fs) {
+                    {
                         BOOLEAN readonly = Property->bReadonly;
-                        if (Vcb->IsExt3fs && !Property->bExt3Writable)
+                        if (Vcb->IsExt3fs && !Vcb->IsExt4fs && !Property->bExt3Writable)
                             readonly = TRUE;
                         if (readonly) {
                             SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
@@ -437,6 +374,23 @@ Ext2ProcessVolumeProperty(
             }
         }
 
+        if (IsFlagOn(Vcb->Flags, VCB_INITIALIZED) &&
+            (Property->Command == APP_CMD_SET_PROPERTY ||
+             Property->Command == APP_CMD_SET_PROPERTY2 ||
+             Property->Command == APP_CMD_SET_PROPERTY3)) {
+            BOOLEAN desired = Property->bReadonly ||
+                (Vcb->IsExt3fs && !Vcb->IsExt4fs && !Property->bExt3Writable);
+            if (!!desired != !!IsVcbReadOnly(Vcb)) {
+                Status = STATUS_NOT_SUPPORTED;
+                __leave;
+            }
+            if (!desired) {
+                Status = Ext2JournalAbortStatus(Vcb);
+                if (!NT_SUCCESS(Status))
+                    __leave;
+            }
+        }
+
         switch (Property->Command) {
 
         case APP_CMD_SET_PROPERTY3:
@@ -486,12 +440,11 @@ Ext2ProcessVolumeProperty(
         case APP_CMD_SET_PROPERTY:
 
             if (Property->bReadonly) {
-                if (IsFlagOn(Vcb->Flags, VCB_INITIALIZED)) {
+                if (IsFlagOn(Vcb->Flags, VCB_INITIALIZED) && !IsVcbReadOnly(Vcb)) {
                     Status = Ext2FlushFiles(NULL, Vcb, FALSE);
                     if (NT_SUCCESS(Status))
                         Status = Ext2FlushVolume(NULL, Vcb, FALSE);
                     if (!NT_SUCCESS(Status)) {
-                        SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
                         __leave;
                     }
                     CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
@@ -499,6 +452,14 @@ Ext2ProcessVolumeProperty(
                 SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
 
             } else {
+
+                /* Initialized volumes were checked before any property
+                 * changes. During initial mount no journal may be present. */
+                if (!IsFlagOn(Vcb->Flags, VCB_INITIALIZED)) {
+                    Status = Ext2JournalAbortStatus(Vcb);
+                    if (!NT_SUCCESS(Status))
+                        __leave;
+                }
 
                 if (Property->bExt3Writable) {
                     SetLongFlag(Vcb->Flags, VCB_FORCE_WRITING);
@@ -623,7 +584,7 @@ Ext2ProcessVolumeProperty(
             Property->bExt2 = TRUE;
             Property->bExt3 = Vcb->IsExt3fs;
             Property->bExt4 = Vcb->IsExt4fs;
-            Property->bReadonly = IsFlagOn(Vcb->Flags, VCB_READ_ONLY);
+            Property->bReadonly = IsVcbReadOnly(Vcb);
             if (!Property->bReadonly && (Vcb->IsExt3fs || Vcb->IsExt4fs)) {
                 Property->bExt3Writable = TRUE;
             } else {

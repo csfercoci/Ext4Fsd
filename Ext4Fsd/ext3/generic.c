@@ -25,10 +25,11 @@ extern PEXT2_GLOBAL Ext2Global;
  *
  * If the IRP context owns an active JBD2 transaction handle, register the
  * buffer with that handle so it is written via the journal on commit.
- * Otherwise fall back to the legacy direct mark_buffer_dirty path.
+ * Otherwise stage a temporary journal handle, or write directly if the
+ * volume has no journal and no outstanding journal-owned buffer images.
  *
- * Returns NTSTATUS: STATUS_SUCCESS, or STATUS_INSUFFICIENT_RESOURCES when
- * the handle buffer list is full (caller must stop mutating metadata).
+ * Any staging error poisons the owning handle so stop cannot commit a
+ * partial metadata operation.
  *
  * The buffer is logically owned by the caller; the helper does not change
  * its refcount or release it.
@@ -42,13 +43,16 @@ Ext2DirtyMetadata(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
     if (IrpContext && IrpContext->Handle) {
         err = ext4_handle_dirty_metadata((handle_t *)IrpContext->Handle,
                                          IrpContext, NULL, bh);
-        if (err)
+        if (err) {
+            handle_t *handle = (handle_t *)IrpContext->Handle;
+            if (!handle->h_err)
+                handle->h_err = err;
             return Ext2WinntError(err);
+        }
         return STATUS_SUCCESS;
     }
 
-    mark_buffer_dirty(bh);
-    return STATUS_SUCCESS;
+    return Ext2WinntError(ext2_journal_dirty_metadata(IrpContext, bh));
 }
 
 /* FUNCTIONS ***************************************************************/
@@ -139,6 +143,8 @@ Ext2RefreshSuper (
         return FALSE;
     }
 
+    Ext2InvalidateInodeCacheAll(Vcb);
+
     /* reload root inode */
     if (Vcb->McbTree) {
 
@@ -214,7 +220,6 @@ Ext2LoadGroupBH(IN PEXT2_VCB Vcb)
             sbi->s_gd[i].bh = sb_getblk(sb, sbi->s_gd[i].block);
             if (!sbi->s_gd[i].bh) {
                 DEBUG(DL_ERR, ("Ext2LoadGroupBH: can't read group descriptor %d\n", i));
-                DbgBreak();
                 __leave;
             }
             sbi->s_gd[i].gd = (struct ext4_group_desc *)sbi->s_gd[i].bh->b_data;
@@ -270,7 +275,6 @@ Ext2LoadGroup(IN PEXT2_VCB Vcb)
         }
 
         if (!ext4_check_descriptors(sb)) {
-            DbgBreak();
             DEBUG(DL_ERR, ("Ext2LoadGroup: group descriptors corrupted !\n"));
             __leave;
         }
@@ -337,10 +341,26 @@ Ext2DropBHEx(IN PEXT2_VCB Vcb, IN BOOLEAN bTeardown)
         while (!IsListEmpty(&Vcb->bd.bd_bh_free)) {
             struct buffer_head *bh;
             PLIST_ENTRY         l;
-            l = RemoveHeadList(&Vcb->bd.bd_bh_free);
+            PLIST_ENTRY         candidate;
+            l = NULL;
+            for (candidate = Vcb->bd.bd_bh_free.Flink;
+                 candidate != &Vcb->bd.bd_bh_free;
+                 candidate = candidate->Flink) {
+                bh = CONTAINING_RECORD(candidate, struct buffer_head, b_link);
+                if (bTeardown || (!buffer_dirty(bh) && !buffer_write_io_error(bh))) {
+                    l = candidate;
+                    break;
+                }
+            }
+            if (!l)
+                break;
+            RemoveEntryList(l);
             bh = CONTAINING_RECORD(l, struct buffer_head, b_link);
             InitializeListHead(&bh->b_link);
             if (0 == atomic_read(&bh->b_count)) {
+                if (bTeardown && (buffer_dirty(bh) || buffer_write_io_error(bh)) &&
+                    !Vcb->JournalCommitError)
+                    Vcb->JournalCommitError = -EIO;
                 buffer_head_remove(&Vcb->bd, bh);
                 free_buffer_head(bh);
             }
@@ -359,6 +379,9 @@ Ext2DropBHEx(IN PEXT2_VCB Vcb, IN BOOLEAN bTeardown)
                                    (unsigned long long)bh->b_blocknr,
                                    atomic_read(&bh->b_count)));
                 }
+                if ((buffer_dirty(bh) || buffer_write_io_error(bh)) &&
+                    !Vcb->JournalCommitError)
+                    Vcb->JournalCommitError = -EIO;
                 buffer_head_remove(&Vcb->bd, bh);
                 free_buffer_head(bh);
             }
@@ -377,13 +400,14 @@ Ext2DropBH(IN PEXT2_VCB Vcb)
     Ext2DropBHEx(Vcb, FALSE);
 }
 
-VOID
+NTSTATUS
 Ext2FlushRange(IN PEXT2_VCB Vcb, LARGE_INTEGER s, LARGE_INTEGER e)
 {
     ULONG len;
+    IO_STATUS_BLOCK iosb;
 
     if (e.QuadPart <= s.QuadPart)
-        return;
+        return STATUS_SUCCESS;
 
     /* loop per 2G */
     while (s.QuadPart < e.QuadPart) {
@@ -392,103 +416,50 @@ Ext2FlushRange(IN PEXT2_VCB Vcb, LARGE_INTEGER s, LARGE_INTEGER e)
         } else {
             len = (ULONG) (e.QuadPart - s.QuadPart);
         }
-        CcFlushCache(&Vcb->SectionObject, &s, len, NULL);
+        CcFlushCache(&Vcb->SectionObject, &s, len, &iosb);
+        if (!NT_SUCCESS(iosb.Status))
+            return iosb.Status;
         s.QuadPart += len;
     }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
 Ext2FlushVcb(IN PEXT2_VCB Vcb)
 {
-    NTSTATUS             Status = STATUS_SUCCESS;
-    LARGE_INTEGER        s = {0}, o;
-    struct ext4_sb_info *sbi = &Vcb->sbi;
-    struct rb_node      *node;
-    struct buffer_head  *bh;
+    NTSTATUS        Status;
+    IO_STATUS_BLOCK IoStatus = {0};
+    LARGE_INTEGER   Delay;
+    ULONG           Tries;
 
-    if (!IsFlagOn(Vcb->Flags, VCB_GD_LOADED)) {
-        CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
-        goto errorout;
-    }
+    Status = Ext2JournalAbortStatus(Vcb);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->MainResource));
-
-    /*
-     * Force commit all pending journal handles BEFORE the bh walk below.
-     * Without this, buffers that are dirty in the pending FIFO would be
-     * written to their home locations via ll_rw_block(WRITE) -> Cc-dirty
-     * -> lazy writer, potentially BEFORE the journal commit record is
-     * durable -- a crash in that window leaves a partial transaction on
-     * disk (some home blocks new, some old, commit record missing or
-     * not replayable).
-     *
-     * Ext2JournalForceCommit drains the pending FIFO: it signals kjournald
-     * to run journal_commit_sync on all deferred handles, which writes
-     * descriptor+data+commit+home blocks in the correct order and clears
-     * the dirty flags.  After it returns, the bh walk below only sees
-     * clean buffers (or buffers dirtied by new activity after the commit,
-     * which are safe to write home directly).
-     */
-    if (sbi->s_journal && !IsVcbReadOnly(Vcb)) {
+    if (EXT4_SB(&Vcb->sb)->s_journal) {
         Status = Ext2JournalForceCommit(Vcb);
         if (!NT_SUCCESS(Status))
             return Status;
     }
 
-    __try {
-
-        /* acqurie gd block */
-        ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
-
-        /* acquire bd lock to avoid bh creation */
-        ExAcquireResourceExclusiveLite(&Vcb->bd.bd_bh_lock, TRUE);
-
-        /* drop unused bh */
-        Ext2DropBH(Vcb);
-
-        /* flush volume with all outstanding bh skipped */
-
-        node = rb_first(&Vcb->bd.bd_bh_root);
-        while (node) {
-
-            bh = container_of(node, struct buffer_head, b_rb_node);
-            node = rb_next(node);
-
-            o.QuadPart = bh->b_blocknr << BLOCK_BITS;
-            ASSERT(o.QuadPart >= s.QuadPart);
-
-            if (o.QuadPart == s.QuadPart) {
-                s.QuadPart = s.QuadPart + bh->b_size;
-                continue;
-            }
-
-            if (o.QuadPart > s.QuadPart) {
-                Ext2FlushRange(Vcb, s, o);
-                s.QuadPart = (bh->b_blocknr << BLOCK_BITS) + bh->b_size;
-                continue;
-            }
-        }
-
-        o = Vcb->PartitionInformation.PartitionLength;
-        Ext2FlushRange(Vcb, s, o);
-
-        node = rb_first(&Vcb->bd.bd_bh_root);
-        while (node) {
-            bh = container_of(node, struct buffer_head, b_rb_node);
-            node = rb_next(node);
-            if (buffer_dirty(bh)) {
-                ll_rw_block(WRITE, 1, &bh);
-            }
-        }
-
-    } __finally {
-
-        ExReleaseResourceLite(&Vcb->bd.bd_bh_lock);
-        ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    Delay.QuadPart = (LONGLONG)-10 * 1000 * 10; /* 10 ms */
+    for (Tries = 0; Tries < 500; Tries++) {
+        if (InterlockedCompareExchange(&Vcb->bd.bd_staging, 0, 0) == 0)
+            break;
+        KeDelayExecutionThread(KernelMode, FALSE, &Delay);
     }
+    if (InterlockedCompareExchange(&Vcb->bd.bd_staging, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
 
-errorout:
-    return Status;
+    Status = Ext2WinntError(ext2_flush_dirty_buffers(&Vcb->bd));
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    CcFlushCache(&Vcb->SectionObject, NULL, 0, &IoStatus);
+    if (!NT_SUCCESS(IoStatus.Status))
+        return IoStatus.Status;
+
+    return Ext2DiskFlushBuffers(Vcb);
 }
 
 BOOLEAN
@@ -522,7 +493,38 @@ Ext2RefreshGroup(
     IN PEXT2_VCB            Vcb
 )
 {
-    return TRUE;
+    struct ext4_sb_info *sbi = &Vcb->sbi;
+    unsigned long i;
+    BOOLEAN rc = FALSE;
+
+    UNREFERENCED_PARAMETER(IrpContext);
+
+    if (!sbi->s_gd)
+        return Ext2LoadGroup(Vcb);
+
+    ExAcquireResourceExclusiveLite(&sbi->s_gd_lock, TRUE);
+    __try {
+        if (!Ext2LoadGroupBH(Vcb))
+            __leave;
+
+        for (i = 0; i < sbi->s_gdb_count; i++) {
+            struct buffer_head *bh = sbi->s_gd[i].bh;
+            LARGE_INTEGER offset;
+            IO_STATUS_BLOCK iosb;
+
+            offset.QuadPart = (LONGLONG)bh->b_blocknr << BLOCK_BITS;
+            if (!CcCopyRead(Vcb->Volume, &offset, bh->b_size, TRUE,
+                            bh->b_data, &iosb) || !NT_SUCCESS(iosb.Status))
+                __leave;
+            set_buffer_uptodate(bh);
+        }
+
+        rc = ext4_check_descriptors(&Vcb->sb) != 0;
+    } __finally {
+        ExReleaseResourceLite(&sbi->s_gd_lock);
+    }
+
+    return rc;
 }
 
 #define EXT2_INODE_CACHE_MAGIC       'CI2E'
@@ -596,8 +598,7 @@ Ext2InodeCacheInsertHashLocked(PEXT2_VCB Vcb, PEXT2_INODE_CACHE_ENTRY Entry)
 
 /* Copy a cached inode into the caller's inode without clobbering the
    caller's identity/ownership fields (i_priv points at the caller's Mcb).
-   i_orphan is in-memory runtime state (s_last_orphan membership) and is
-   never decoded from disk - preserve it like i_priv. */
+   Orphan state is reconciled with the current chain by the load/save paths. */
 static VOID
 Ext2InodeCacheCopyOut(struct inode *Dst, struct inode *Src)
 {
@@ -605,14 +606,12 @@ Ext2InodeCacheCopyOut(struct inode *Dst, struct inode *Src)
     void               *priv = Dst->i_priv;
     atomic_t            cnt  = Dst->i_count;
     __u32               ver  = Dst->i_version;
-    __u32               orph = Dst->i_orphan;
 
     *Dst = *Src;
     Dst->i_sb = sb;
     Dst->i_priv = priv;
     Dst->i_count = cnt;
     Dst->i_version = ver;
-    Dst->i_orphan = orph;
 }
 
 static VOID
@@ -826,7 +825,6 @@ Ext2GetInodeLba (
     gd = ext4_get_group_desc(&Vcb->sb, group, &bh);
     if (!bh) {
         *offset = 0;
-        DbgBreak();
         return FALSE;
     }
     loc = (LONGLONG)ext4_inode_table(&Vcb->sb, gd);
@@ -890,7 +888,7 @@ void Ext2EncodeInode(struct ext4_inode *dst,  struct inode *src)
         dst->i_size_high = (__u32)(src->i_size >> 32);
     }
     dst->i_file_acl_lo = (__u32)src->i_file_acl;
-    dst->osd2.linux2.l_i_file_acl_high |= (__u16)(src->i_file_acl >> 32);
+    dst->osd2.linux2.l_i_file_acl_high = (__u16)(src->i_file_acl >> 32);
     dst->i_atime = src->i_atime;
     dst->i_ctime = src->i_ctime;
     dst->i_mtime = src->i_mtime;
@@ -914,12 +912,13 @@ void Ext2EncodeInode(struct ext4_inode *dst,  struct inode *src)
     }
 }
 
-BOOLEAN
-Ext2LoadInode (IN PEXT2_VCB Vcb,
+static BOOLEAN
+Ext2LoadInodeRaw (IN PEXT2_VCB Vcb,
                IN struct inode *Inode)
 {
     struct ext4_inode*      ext4i;
     struct ext4_inode_info  unused = {0};
+    struct inode            decoded = *Inode;
     LONGLONG                offset;
 
     if (!Ext2GetInodeLba(Vcb, Inode->i_ino, &offset))  {
@@ -937,17 +936,98 @@ Ext2LoadInode (IN PEXT2_VCB Vcb,
         return FALSE;
     }
 
-    Ext2DecodeInode(Inode, ext4i);
+    Ext2DecodeInode(&decoded, ext4i);
 
-    ext4_inode_csum_verify(Inode, ext4i, &unused);
+    if (!ext4_inode_csum_verify(&decoded, ext4i, &unused)) {
+        Ext2FreePool(ext4i, EXT2_INODE_MAGIC);
+        return FALSE;
+    }
+    Ext2InodeCacheCopyOut(Inode, &decoded);
 
     Ext2FreePool(ext4i, EXT2_INODE_MAGIC);
 
     return TRUE;
 }
 
+/* s_gd_lock serializes the chain and inode-table images. Do not recurse
+ * through the decoded inode cache: membership is volume state, not identity. */
 BOOLEAN
-Ext2LoadInodeCached(IN PEXT2_VCB Vcb,
+Ext2GetOrphanState(PEXT2_VCB Vcb, ULONG Ino, ULONG *Member, ULONG *Next)
+{
+    ULONG cur = le32_to_cpu(Vcb->SuperBlock->s_last_orphan);
+    ULONG guard = 0;
+    struct inode tmp = {0};
+
+    *Member = 0;
+    *Next = 0;
+    while (cur) {
+        if (++guard > INODES_COUNT || cur < EXT4_GOOD_OLD_FIRST_INO || cur > INODES_COUNT)
+            return FALSE;
+        tmp.i_ino = cur;
+        tmp.i_sb = &Vcb->sb;
+        if (!Ext2LoadInodeRaw(Vcb, &tmp))
+            return FALSE;
+        if (tmp.i_dtime == cur || (tmp.i_dtime &&
+            (tmp.i_dtime < EXT4_GOOD_OLD_FIRST_INO || tmp.i_dtime > INODES_COUNT)))
+            return FALSE;
+        if (cur == Ino) {
+            *Member = 1;
+            *Next = tmp.i_dtime;
+            return TRUE;
+        }
+        cur = tmp.i_dtime;
+    }
+    return TRUE;
+}
+
+static BOOLEAN
+Ext2ReconcileOrphanInode(PEXT2_VCB Vcb, struct inode *Inode, ULONG StoredDtime)
+{
+    ULONG member, next;
+    if (!Ext2GetOrphanState(Vcb, Inode->i_ino, &member, &next))
+        return FALSE;
+    if (member)
+        Inode->i_dtime = next;
+    else
+        Inode->i_dtime = StoredDtime;
+    Inode->i_orphan = member;
+    return TRUE;
+}
+
+BOOLEAN
+Ext2LoadInode(IN PEXT2_VCB Vcb, IN struct inode *Inode)
+{
+    ULONG member, next;
+    BOOLEAN rc;
+
+    ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+    rc = Ext2LoadInodeRaw(Vcb, Inode);
+    if (rc && EXT4_SB(&Vcb->sb)->s_journal) {
+        rc = Ext2GetOrphanState(Vcb, Inode->i_ino, &member, &next);
+        if (rc) {
+            Inode->i_orphan = member;
+            if (member)
+                Inode->i_dtime = next;
+        }
+    }
+    ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    return rc;
+}
+
+/* Replay preflight traverses the authoritative chain itself; reconciling
+ * membership for every node would rescan that same chain quadratically. */
+BOOLEAN
+Ext2LoadInodeForOrphanScan(IN PEXT2_VCB Vcb, IN struct inode *Inode)
+{
+    BOOLEAN rc;
+    ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+    rc = Ext2LoadInodeRaw(Vcb, Inode);
+    ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    return rc;
+}
+
+static BOOLEAN
+Ext2LoadInodeCachedRaw(IN PEXT2_VCB Vcb,
                     IN struct inode *Inode)
 {
     PUCHAR                  raw = NULL;
@@ -1008,6 +1088,7 @@ Ext2LoadInodeCached(IN PEXT2_VCB Vcb,
 
     for (i = 0; i < inodesPerBlock; i++) {
         struct inode tmp = {0};
+        struct ext4_inode_info unused = {0};
         struct ext4_inode *rawInode;
         ULONG currentInode = firstInode + i;
 
@@ -1022,13 +1103,23 @@ Ext2LoadInodeCached(IN PEXT2_VCB Vcb,
         }
 
         rawInode = (struct ext4_inode *)(raw + i * Vcb->InodeSize);
+        if (currentInode != inodeNo &&
+            rawInode->i_mode == 0 && rawInode->i_links_count == 0) {
+            continue;
+        }
         tmp.i_ino = currentInode;
         tmp.i_sb = &Vcb->sb;
         Ext2DecodeInode(&tmp, rawInode);
 
+        if (!ext4_inode_csum_verify(&tmp, rawInode, &unused)) {
+            if (currentInode == inodeNo) {
+                Ext2FreePool(raw, EXT2_INODE_MAGIC);
+                return FALSE;
+            }
+            continue;
+        }
+
         if (currentInode == inodeNo) {
-            struct ext4_inode_info unused = {0};
-            ext4_inode_csum_verify(&tmp, rawInode, &unused);
             Ext2InodeCacheCopyOut(Inode, &tmp);
             found = TRUE;
             Ext2InodeCacheStore(Vcb, currentInode, &tmp, generation);
@@ -1048,6 +1139,26 @@ Ext2LoadInodeCached(IN PEXT2_VCB Vcb,
 }
 
 BOOLEAN
+Ext2LoadInodeCached(IN PEXT2_VCB Vcb, IN struct inode *Inode)
+{
+    ULONG member, next;
+    BOOLEAN rc;
+
+    ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+    rc = Ext2LoadInodeCachedRaw(Vcb, Inode);
+    if (rc && EXT4_SB(&Vcb->sb)->s_journal) {
+        rc = Ext2GetOrphanState(Vcb, Inode->i_ino, &member, &next);
+        if (rc) {
+            Inode->i_orphan = member;
+            if (member)
+                Inode->i_dtime = next;
+        }
+    }
+    ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    return rc;
+}
+
+BOOLEAN
 Ext2ClearInode (
     IN PEXT2_IRP_CONTEXT IrpContext,
     IN PEXT2_VCB Vcb,
@@ -1056,6 +1167,14 @@ Ext2ClearInode (
     LONGLONG            Offset = 0;
     BOOLEAN             rc;
 
+    ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+    if (EXT4_SB(&Vcb->sb)->s_journal) {
+        ULONG member, next;
+        if (!Ext2GetOrphanState(Vcb, Inode, &member, &next) || member) {
+            rc = FALSE;
+            goto errorout;
+        }
+    }
     Ext2InvalidateInodeCache(Vcb, Inode);
 
     rc = Ext2GetInodeLba(Vcb, Inode, &Offset);
@@ -1070,19 +1189,27 @@ Ext2ClearInode (
     }
 
 errorout:
-
+    ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    if (!rc && IrpContext && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = -EIO;
     return rc;
 }
 
-BOOLEAN
-Ext2SaveInode ( IN PEXT2_IRP_CONTEXT IrpContext,
+static BOOLEAN
+Ext2SaveInodeInternal ( IN PEXT2_IRP_CONTEXT IrpContext,
                 IN PEXT2_VCB Vcb,
-                IN struct inode *Inode)
+                IN struct inode *Inode,
+                IN ULONG OrphanUpdate)
 {
     struct ext4_inode*      ext4i;
     struct ext4_inode_info  unused = {0};
     LONGLONG                offset;
     BOOLEAN                 rc = 0;
+
+    if (IrpContext && IrpContext->Handle &&
+        ((handle_t *)IrpContext->Handle)->h_err)
+        return FALSE;
 
     DEBUG(DL_INF, ( "Ext2SaveInode: Saving Inode %xh: Mode=%xh Size=%xh\n",
                     Inode->i_ino, Inode->i_mode, Inode->i_size));
@@ -1112,6 +1239,23 @@ Ext2SaveInode ( IN PEXT2_IRP_CONTEXT IrpContext,
         goto errorout;
     }
 
+    if (!OrphanUpdate && EXT4_SB(&Vcb->sb)->s_journal) {
+        if (!Ext2ReconcileOrphanInode(Vcb, Inode, le32_to_cpu(ext4i->i_dtime))) {
+            rc = FALSE;
+            ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+            Ext2FreePool(ext4i, EXT2_INODE_MAGIC);
+            goto errorout;
+        }
+    }
+    if (OrphanUpdate == 2 && EXT4_SB(&Vcb->sb)->s_journal) {
+        ULONG member, next;
+        if (Inode->i_nlink || !Ext2GetOrphanState(Vcb, Inode->i_ino, &member, &next) || member) {
+            rc = FALSE;
+            ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+            Ext2FreePool(ext4i, EXT2_INODE_MAGIC);
+            goto errorout;
+        }
+    }
     Ext2EncodeInode(ext4i, Inode);
 
     ext4_inode_csum_set(Inode, ext4i, &unused);
@@ -1131,7 +1275,35 @@ Ext2SaveInode ( IN PEXT2_IRP_CONTEXT IrpContext,
     Ext2FreePool(ext4i, EXT2_INODE_MAGIC);
 
 errorout:
+    if (!rc && IrpContext && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = -EIO;
     return rc;
+}
+
+BOOLEAN
+Ext2SaveInode(IN PEXT2_IRP_CONTEXT IrpContext, IN PEXT2_VCB Vcb,
+              IN struct inode *Inode)
+{
+    return Ext2SaveInodeInternal(IrpContext, Vcb, Inode, FALSE);
+}
+
+/* Only orphan splices may replace the authoritative NEXT_ORPHAN field. */
+BOOLEAN
+Ext2SaveOrphanInode(IN PEXT2_IRP_CONTEXT IrpContext, IN PEXT2_VCB Vcb,
+                    IN struct inode *Inode)
+{
+    return Ext2SaveInodeInternal(IrpContext, Vcb, Inode, TRUE);
+}
+
+BOOLEAN
+Ext2SaveDeletedInode(IN PEXT2_IRP_CONTEXT IrpContext, IN PEXT2_VCB Vcb,
+                     IN struct inode *Inode)
+{
+    /* An ordinary inode save must never treat a stale link as a timestamp. */
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return FALSE;
+    return Ext2SaveInodeInternal(IrpContext, Vcb, Inode, 2);
 }
 
 BOOLEAN
@@ -1139,29 +1311,24 @@ Ext2LoadInodeXattr(IN PEXT2_VCB Vcb,
 	IN struct inode *Inode,
 	IN PEXT2_INODE InodeXattr)
 {
-	IO_STATUS_BLOCK     IoStatus;
 	LONGLONG            Offset;
+	struct ext4_inode_info unused = {0};
+	struct inode ChecksumInode = *Inode;
 
 	if (!Ext2GetInodeLba(Vcb, Inode->i_ino, &Offset)) {
 		DEBUG(DL_ERR, ("Ext2LoadRawInode: error get inode(%xh)'s addr.\n", Inode->i_ino));
 		return FALSE;
 	}
 
-	if (!CcCopyRead(
-		Vcb->Volume,
-		(PLARGE_INTEGER)&Offset,
-		Vcb->InodeSize,
-		TRUE,
-		(PVOID)InodeXattr,
-		&IoStatus)) {
+	if (!Ext2LoadBuffer(NULL, Vcb, Offset, Vcb->InodeSize, InodeXattr)) {
 		return FALSE;
 	}
-
-	if (!NT_SUCCESS(IoStatus.Status)) {
+	ChecksumInode.i_generation = le32_to_cpu(((struct ext4_inode *)InodeXattr)->i_generation);
+	if (!ext4_inode_csum_verify(&ChecksumInode, (struct ext4_inode *)InodeXattr, &unused))
 		return FALSE;
-	}
-
-	Ext2EncodeInode(InodeXattr, Inode);
+	if (Vcb->InodeSize > EXT2_GOOD_OLD_INODE_SIZE &&
+	    le16_to_cpu(((struct ext4_inode *)InodeXattr)->i_extra_isize) != Inode->i_extra_isize)
+		return FALSE;
 	return TRUE;
 }
 
@@ -1171,14 +1338,19 @@ Ext2SaveInodeXattr(IN PEXT2_IRP_CONTEXT IrpContext,
 	IN struct inode *Inode,
 	IN PEXT2_INODE InodeXattr)
 {
-	IO_STATUS_BLOCK     IoStatus;
 	LONGLONG            Offset = 0;
 	ULONG               InodeSize = Vcb->InodeSize;
-	BOOLEAN             rc = 0;
+	ULONG               EaOffset;
+	BOOLEAN             rc = FALSE;
+	struct ext4_inode  *Current = NULL;
+	struct ext4_inode_info unused = {0};
+	struct inode        ChecksumInode;
 
 	/* There is no way to put EA information in such a small inode */
-	if (InodeSize == EXT2_GOOD_OLD_INODE_SIZE)
+	if (InodeSize <= EXT2_GOOD_OLD_INODE_SIZE ||
+	    Inode->i_extra_isize > InodeSize - EXT2_GOOD_OLD_INODE_SIZE)
 		return FALSE;
+	EaOffset = EXT2_GOOD_OLD_INODE_SIZE + Inode->i_extra_isize;
 
 	DEBUG(DL_INF, ("Ext2SaveInodeXattr: Saving Inode %xh: Mode=%xh Size=%xh\n",
 		Inode->i_ino, Inode->i_mode, Inode->i_size));
@@ -1188,19 +1360,41 @@ Ext2SaveInodeXattr(IN PEXT2_IRP_CONTEXT IrpContext,
 		goto errorout;
 	}
 
-	rc = Ext2SaveBuffer(IrpContext,
-									Vcb,
-									Offset + EXT2_GOOD_OLD_INODE_SIZE + Inode->i_extra_isize,
-									InodeSize - EXT2_GOOD_OLD_INODE_SIZE - Inode->i_extra_isize,
-									(char *)InodeXattr + EXT2_GOOD_OLD_INODE_SIZE + Inode->i_extra_isize);
+	Current = (struct ext4_inode *)Ext2AllocatePool(NonPagedPool, InodeSize,
+												 EXT2_INODE_MAGIC);
+	if (!Current) {
+		rc = FALSE;
+		goto errorout;
+	}
 
-	Ext2InvalidateInodeCache(Vcb, Inode->i_ino);
+	/* Serialize with inode saves and orphan splices.  Only the EA region
+	 * comes from the earlier snapshot; all other bytes must remain current. */
+	ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+	rc = Ext2LoadBuffer(NULL, Vcb, Offset, InodeSize, Current);
+	if (rc && le16_to_cpu(Current->i_extra_isize) != Inode->i_extra_isize)
+		rc = FALSE;
+	if (rc) {
+		RtlCopyMemory((char *)Current + EaOffset,
+					  (char *)InodeXattr + EaOffset, InodeSize - EaOffset);
+		ChecksumInode = *Inode;
+		ChecksumInode.i_generation = le32_to_cpu(Current->i_generation);
+		ext4_inode_csum_set(&ChecksumInode, Current, &unused);
+		Ext2InvalidateInodeCache(Vcb, Inode->i_ino);
+		rc = Ext2SaveBuffer(IrpContext, Vcb, Offset, InodeSize, Current);
+		if (rc)
+			Ext2InvalidateInodeCache(Vcb, Inode->i_ino);
+	}
+	ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+	Ext2FreePool(Current, EXT2_INODE_MAGIC);
 
 	if (rc && IsFlagOn(Vcb->Flags, VCB_FLOPPY_DISK)) {
 		Ext2StartFloppyFlushDpc(Vcb, NULL, NULL);
 	}
 
 errorout:
+	if (!rc && IrpContext && IrpContext->Handle &&
+	    !((handle_t *)IrpContext->Handle)->h_err)
+		((handle_t *)IrpContext->Handle)->h_err = -EIO;
 	return rc;
 }
 
@@ -1218,7 +1412,6 @@ Ext2LoadBlock (IN PEXT2_VCB Vcb,
 
         if (!bh) {
             DEBUG(DL_ERR, ("Ext2Loadblock: can't load block %u\n", Index));
-            DbgBreak();
             __leave;
         }
 
@@ -1257,7 +1450,6 @@ Ext2SaveBlock ( IN PEXT2_IRP_CONTEXT    IrpContext,
 
         if (!bh) {
             DEBUG(DL_ERR, ("Ext2Saveblock: can't load block %u\n", Index));
-            DbgBreak();
             __leave;
         }
 
@@ -1285,7 +1477,7 @@ Ext2LoadBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
                 IN PVOID                buf )
 {
     struct buffer_head *bh = NULL;
-    BOOLEAN             rc;
+    BOOLEAN             rc = FALSE;
 
     __try {
 
@@ -1303,7 +1495,6 @@ Ext2LoadBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
             bh = sb_getblk(&Vcb->sb, block);
             if (!bh) {
                 DEBUG(DL_ERR, ("Ext2SaveBuffer: can't load block %I64u\n", block));
-                DbgBreak();
                 __leave;
             }
 
@@ -1354,6 +1545,7 @@ Ext2ZeroBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
 
             sector_t    block;
             ULONG       len = 0, delta = 0;
+            NTSTATUS    DirtyStatus;
 
             block = (sector_t) (offset >> BLOCK_BITS);
             delta = (ULONG)offset & (BLOCK_SIZE - 1);
@@ -1369,7 +1561,6 @@ Ext2ZeroBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
 
             if (!bh) {
                 DEBUG(DL_ERR, ("Ext2SaveBuffer: can't load block %I64u\n", block));
-                DbgBreak();
                 __leave;
             }
 
@@ -1382,16 +1573,15 @@ Ext2ZeroBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
             }
 
             __try {
-                if (delta == 0 && len >= BLOCK_SIZE) {
-                    /* bh (cache) was already cleaned as zero */
-                } else {
-                    RtlZeroMemory(bh->b_data + delta, len);
-                }
-                if (!NT_SUCCESS(Ext2DirtyMetadata(IrpContext, Vcb, bh)))
-                    __leave;
+                /* sb_getblk_zero can return an existing, nonzero cached bh. */
+                RtlZeroMemory(bh->b_data + delta, len);
+                DirtyStatus = Ext2DirtyMetadata(IrpContext, Vcb, bh);
             } __finally {
                 fini_bh(&bh);
             }
+
+            if (!NT_SUCCESS(DirtyStatus))
+                __leave;
 
             offset = offset + len;
             size = size - len;
@@ -1425,6 +1615,7 @@ Ext2SaveBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
 
             sector_t    block;
             ULONG       len = 0, delta = 0;
+            NTSTATUS    DirtyStatus = STATUS_SUCCESS;
 
             block = (sector_t) (offset >> BLOCK_BITS);
             delta = (ULONG)offset & (BLOCK_SIZE - 1);
@@ -1440,7 +1631,6 @@ Ext2SaveBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
 
             if (!bh) {
                 DEBUG(DL_ERR, ("Ext2SaveBuffer: can't load block %I64u\n", block));
-                DbgBreak();
                 __leave;
             }
 
@@ -1454,11 +1644,13 @@ Ext2SaveBuffer( IN PEXT2_IRP_CONTEXT    IrpContext,
 
             __try {
                 RtlCopyMemory(bh->b_data + delta, buf, len);
-                if (!NT_SUCCESS(Ext2DirtyMetadata(IrpContext, Vcb, bh)))
-                    __leave;
+                DirtyStatus = Ext2DirtyMetadata(IrpContext, Vcb, bh);
             } __finally {
                 fini_bh(&bh);
             }
+
+            if (!NT_SUCCESS(DirtyStatus))
+                __leave;
 
             buf = (PUCHAR)buf + len;
             offset = offset + len;
@@ -1518,6 +1710,8 @@ Ext2NewBlock(
     RTL_BITMAP              BlockBitmap;
 
     ULONG                   Group = 0;
+    RTL_BITMAP              SearchBitmap;
+    PULONG                  SearchBits = NULL;
     ULONG                   Index = 0xFFFFFFFF;
     ULONG                   dwHint = 0;
     ULONG                   Count = 0;
@@ -1526,6 +1720,9 @@ Ext2NewBlock(
     NTSTATUS                Status = STATUS_DISK_FULL;
 
     *Block = 0;
+    SearchBits = kmalloc(Vcb->sb.s_blocksize, GFP_NOFS);
+    if (!SearchBits)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
     ExAcquireResourceExclusiveLite(&Vcb->MetaBlock, TRUE);
 
@@ -1592,37 +1789,44 @@ Again:
 
     if (ext4_free_blks_count(sb, gd)) {
 
-        if (Group == Vcb->sbi.s_groups_count - 1) {
-
-            Length = (ULONG)(TOTAL_BLOCKS % BLOCKS_PER_GROUP);
-
-            /* s_blocks_count is integer multiple of s_blocks_per_group */
-            if (Length == 0) {
-                Length = BLOCKS_PER_GROUP;
-            }
-        } else {
-            Length = BLOCKS_PER_GROUP;
+        Length = Ext2GroupBlockCount(TOTAL_BLOCKS, EXT2_FIRST_DATA_BLOCK,
+                                     BLOCKS_PER_GROUP, Group,
+                                     Vcb->sbi.s_groups_count);
+        if (Length == 0) {
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            goto errorout;
         }
 
         /* initialize bitmap buffer */
         RtlInitializeBitMap(&BlockBitmap, (PULONG)bh->b_data, Length);
 
         /* try to find a clear bit range */
-        Index = RtlFindClearBits(&BlockBitmap, *Number, dwHint);
+        RtlCopyMemory(SearchBits, bh->b_data, Vcb->sb.s_blocksize);
+        ext2_journal_mask_pending_frees(sb,
+            (sector_t)EXT2_FIRST_DATA_BLOCK + (sector_t)Group * BLOCKS_PER_GROUP,
+            Length, SearchBits);
+        RtlInitializeBitMap(&SearchBitmap, SearchBits, Length);
+        Index = RtlFindClearBits(&SearchBitmap, *Number, dwHint);
 
         /* We could not get new block in the prefered group */
         if (Index == 0xFFFFFFFF) {
 
             /* search clear bits from the hint block */
-            Count = RtlFindNextForwardRunClear(&BlockBitmap, dwHint, &Index);
+            Count = RtlFindNextForwardRunClear(&SearchBitmap, dwHint, &Index);
             if (dwHint != 0 && Count == 0) {
                 /* search clear bits from the very beginning */
-                Count = RtlFindNextForwardRunClear(&BlockBitmap, 0, &Index);
+                Count = RtlFindNextForwardRunClear(&SearchBitmap, 0, &Index);
             }
 
             if (Count == 0) {
-
-                RtlZeroMemory(&BlockBitmap, sizeof(RTL_BITMAP));
+                if (RtlNumberOfClearBits(&BlockBitmap) != 0) {
+                    /* Exclusion is temporary; do not corrupt free counters. */
+                    dwHint = 0;
+                    Group = (Group + 1) % Vcb->sbi.s_groups_count;
+                    if (Group != GroupHint)
+                        goto Again;
+                    goto errorout;
+                }
 
                 /* no blocks found: repair both group and superblock counters */
                 {
@@ -1640,8 +1844,11 @@ Again:
                 ext4_block_bitmap_csum_set(sb, Group, gd, bh);
                 Ext2SaveGroup(IrpContext, Vcb, Group);
 
-                /* will try next group */
-                goto Again;
+                dwHint = 0;
+                Group = (Group + 1) % Vcb->sbi.s_groups_count;
+                if (Group != GroupHint)
+                    goto Again;
+                goto errorout;
 
             } else {
 
@@ -1683,10 +1890,16 @@ Again:
 
             ext4_free_blks_set(sb, gd, (__u32)NewFree);
             Ext2ApplyGroupBlkDelta(Vcb, OldFree, (ext3_fsblk_t)NewFree);
-            Ext2SaveSuper(IrpContext, Vcb);
+            if (!Ext2SaveSuper(IrpContext, Vcb)) {
+                Status = STATUS_IO_DEVICE_ERROR;
+                goto errorout;
+            }
         }
         ext4_block_bitmap_csum_set(sb, Group, gd, bh);
-        Ext2SaveGroup(IrpContext, Vcb, Group);
+        if (!Ext2SaveGroup(IrpContext, Vcb, Group)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto errorout;
+        }
 
         /* validate the new allocated block number */
         *Block = Index + EXT2_FIRST_DATA_BLOCK + Group * BLOCKS_PER_GROUP;
@@ -1724,18 +1937,24 @@ errorout:
     if (bh)
         fini_bh(&bh);
 
+    kfree(SearchBits);
+
     if (gb)
         fini_bh(&gb);
 
+    if (!NT_SUCCESS(Status) && Status != STATUS_DISK_FULL &&
+        IrpContext && IrpContext->Handle && !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
     return Status;
 }
 
 NTSTATUS
-Ext2FreeBlock(
+Ext2FreeBlockEx(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN PEXT2_VCB            Vcb,
     IN ULONG                Block,
-    IN ULONG                Number
+    IN ULONG                Number,
+    IN BOOLEAN              Revoke
 )
 {
     struct super_block     *sb = &Vcb->sb;
@@ -1752,6 +1971,16 @@ Ext2FreeBlock(
     ULONG           Count;
 
     NTSTATUS        Status = STATUS_UNSUCCESSFUL;
+
+    /* Reject the entire range before changing any bitmap.  In particular,
+     * don't partially free a range which runs past the filesystem or wraps
+     * this interface's 32-bit block number. */
+    if (Number == 0)
+        return STATUS_SUCCESS;
+    if (Block < EXT2_FIRST_DATA_BLOCK || (ULONGLONG)Block >= TOTAL_BLOCKS ||
+        (ULONGLONG)Number > TOTAL_BLOCKS - (ULONGLONG)Block ||
+        (ULONGLONG)Number > (ULONGLONG)MAXULONG + 1 - Block)
+        return STATUS_DISK_CORRUPT_ERROR;
 
     ExAcquireResourceExclusiveLite(&Vcb->MetaBlock, TRUE);
 
@@ -1775,8 +2004,8 @@ Again:
          Block >= TOTAL_BLOCKS ||
          Group >= Vcb->sbi.s_groups_count) {
 
-        DbgBreak();
-        Status = STATUS_SUCCESS;
+        Status = STATUS_DISK_CORRUPT_ERROR;
+        goto errorout;
 
     } else  {
 
@@ -1795,17 +2024,12 @@ Again:
             goto errorout;
         }
 
-        if (Group == Vcb->sbi.s_groups_count - 1) {
-
-            Length = (ULONG)(TOTAL_BLOCKS % BLOCKS_PER_GROUP);
-
-            /* s_blocks_count is integer multiple of s_blocks_per_group */
-            if (Length == 0) {
-                Length = BLOCKS_PER_GROUP;
-            }
-
-        } else {
-            Length = BLOCKS_PER_GROUP;
+        Length = Ext2GroupBlockCount(TOTAL_BLOCKS, EXT2_FIRST_DATA_BLOCK,
+                                     BLOCKS_PER_GROUP, Group,
+                                     Vcb->sbi.s_groups_count);
+        if (Length == 0 || Index >= Length) {
+            Status = STATUS_DISK_CORRUPT_ERROR;
+            goto errorout;
         }
 
         /* load block bitmap through buffer_head so it can be journaled */
@@ -1832,6 +2056,10 @@ Again:
             ext3_fsblk_t OldFree = ext4_free_blks_count(sb, gd);
             ULONG NewFree;
 
+            Status = Ext2WinntError(ext2_journal_pending_free(
+                IrpContext, bh, Block, Count));
+            if (!NT_SUCCESS(Status))
+                goto errorout;
             RtlClearBits(&BlockBitmap, Index, Count);
             NewFree = RtlNumberOfClearBits(&BlockBitmap);
 
@@ -1845,16 +2073,24 @@ Again:
 
             ext4_free_blks_set(sb, gd, (__u32)NewFree);
             Ext2ApplyGroupBlkDelta(Vcb, OldFree, (ext3_fsblk_t)NewFree);
-            Ext2SaveSuper(IrpContext, Vcb);
+            if (!Ext2SaveSuper(IrpContext, Vcb)) {
+                Status = STATUS_IO_DEVICE_ERROR;
+                goto errorout;
+            }
         }
 
         ext4_block_bitmap_csum_set(sb, Group, gd, bh);
 
-        Ext2SaveGroup(IrpContext, Vcb, Group);
+        if (!Ext2SaveGroup(IrpContext, Vcb, Group)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto errorout;
+        }
 
-        /* record revoke for each freed block so log replay does not
-         * resurrect stale metadata onto the now-reusable blocks. */
-        if (IrpContext && IrpContext->Handle) {
+        /* Record a revoke only for blocks that could carry a journaled
+         * metadata image. Plain data blocks never enter the log, so replay
+         * cannot resurrect stale contents onto them; skipping their revokes
+         * keeps ordinary large truncates far below MAX_HANDLE_REVOKES. */
+        if (Revoke && IrpContext && IrpContext->Handle) {
             ULONG k;
             for (k = 0; k < Count; k++) {
                 Status = Ext2JournalRevokeBlock(
@@ -1881,6 +2117,7 @@ Again:
                 goto Again;
             } else {
                 DEBUG(DL_ERR, ("Ext2FreeBlock: block number beyonds max group.\n"));
+                Status = STATUS_DISK_CORRUPT_ERROR;
                 goto errorout;
             }
         }
@@ -1890,6 +2127,9 @@ Again:
 
 errorout:
 
+    if (!NT_SUCCESS(Status) && IrpContext && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
     if (bh)
         fini_bh(&bh);
 
@@ -1899,6 +2139,18 @@ errorout:
     ExReleaseResourceLite(&Vcb->MetaBlock);
 
     return Status;
+}
+
+/* Legacy metadata-oriented free: revokes every freed block. */
+NTSTATUS
+Ext2FreeBlock(
+    IN PEXT2_IRP_CONTEXT    IrpContext,
+    IN PEXT2_VCB            Vcb,
+    IN ULONG                Block,
+    IN ULONG                Number
+)
+{
+    return Ext2FreeBlockEx(IrpContext, Vcb, Block, Number, TRUE);
 }
 
 NTSTATUS
@@ -2412,11 +2664,17 @@ Ext2FreeInode(
                                ext4_used_dirs_count(sb, gd) - 1);
         }
         ext4_inode_bitmap_csum_set(sb, Group, gd, bh, EXT4_INODES_PER_GROUP(sb) / 8);
-        Ext2SaveGroup(IrpContext, Vcb, Group);
+        if (!Ext2SaveGroup(IrpContext, Vcb, Group)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto errorout;
+        }
 
         Vcb->SuperBlock->s_free_inodes_count =
             cpu_to_le32(le32_to_cpu(Vcb->SuperBlock->s_free_inodes_count) + 1);
-        Ext2SaveSuper(IrpContext, Vcb);
+        if (!Ext2SaveSuper(IrpContext, Vcb)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto errorout;
+        }
         Status = STATUS_SUCCESS;
     }
 

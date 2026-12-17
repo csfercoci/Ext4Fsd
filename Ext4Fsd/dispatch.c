@@ -43,6 +43,7 @@ Ext2OplockComplete (
     IN PIRP Irp
 )
 {
+    NTSTATUS Status;
     //
     //  Check on the return value in the Irp.
     //
@@ -53,14 +54,15 @@ Ext2OplockComplete (
         //  queue the Irp context in the workqueue.
         //
 
-        if (!NT_SUCCESS(Ext2QueueRequest((PEXT2_IRP_CONTEXT)Context))) {
+        Status = Ext2QueueRequest((PEXT2_IRP_CONTEXT)Context);
+        if (!NT_SUCCESS(Status)) {
 
             //
             //  queue failed, complete the request
             //
 
             Ext2CompleteIrpContext( (PEXT2_IRP_CONTEXT) Context,
-                                    Irp->IoStatus.Status );
+                                    Status );
         }
 
     } else {
@@ -174,6 +176,18 @@ Ext2QueueRequest (IN PEXT2_IRP_CONTEXT IrpContext)
     ASSERT((IrpContext->Identifier.Type == EXT2ICX) &&
            (IrpContext->Identifier.Size == sizeof(EXT2_IRP_CONTEXT)));
 
+    if (!ExAcquireRundownProtection(&Ext2Global->QueuedIrpRundown)) {
+        /*
+         * Most callers hand the context to this function and return
+         * STATUS_PENDING without handling a queue failure. Complete it
+         * here rather than leak an IRP during unload. Do not return a
+         * failure: callers must not touch the now-freed IrpContext.
+         */
+        IoMarkIrpPending(IrpContext->Irp);
+        Ext2CompleteIrpContext(IrpContext, STATUS_DELETE_PENDING);
+        return STATUS_PENDING;
+    }
+
     /* set the flags of "can wait" and "queued" */
     SetFlag(IrpContext->Flags, IRP_CONTEXT_FLAG_WAIT);
     SetFlag(IrpContext->Flags, IRP_CONTEXT_FLAG_REQUEUED);
@@ -181,6 +195,7 @@ Ext2QueueRequest (IN PEXT2_IRP_CONTEXT IrpContext)
     /* make sure the buffer is kept valid in system context */
     Status = Ext2LockIrp(IrpContext, IrpContext->Irp);
     if (!NT_SUCCESS(Status)) {
+        ExReleaseRundownProtection(&Ext2Global->QueuedIrpRundown);
         return Status;
     }
 
@@ -231,6 +246,7 @@ Ext2DeQueueRequest (IN PVOID Context)
         IoSetTopLevelIrp(NULL);
 
         FsRtlExitFileSystem();
+        ExReleaseRundownProtection(&Ext2Global->QueuedIrpRundown);
     }
 }
 
@@ -316,8 +332,17 @@ Ext2BuildRequest (PDEVICE_OBJECT   DeviceObject, PIRP Irp)
 {
     BOOLEAN             AtIrqlPassiveLevel = FALSE;
     BOOLEAN             IsTopLevelIrp = FALSE;
+    BOOLEAN             RundownAcquired;
     PEXT2_IRP_CONTEXT   IrpContext = NULL;
     NTSTATUS            Status = STATUS_UNSUCCESSFUL;
+
+    RundownAcquired = ExAcquireRundownProtection(&Ext2Global->ActiveIrpRundown);
+    if (!RundownAcquired) {
+        Irp->IoStatus.Status = STATUS_DELETE_PENDING;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_DELETE_PENDING;
+    }
 
     __try {
 
@@ -371,6 +396,7 @@ Ext2BuildRequest (PDEVICE_OBJECT   DeviceObject, PIRP Irp)
         if (AtIrqlPassiveLevel) {
             FsRtlExitFileSystem();
         }
+        ExReleaseRundownProtection(&Ext2Global->ActiveIrpRundown);
     }
 
     return Status;

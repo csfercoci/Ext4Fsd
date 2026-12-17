@@ -103,6 +103,7 @@ Ext2FloppyFlush(IN PVOID Parameter)
 
     IoSetTopLevelIrp(NULL);
     Ext2FreePool(Parameter, EXT2_FLPFLUSH_MAGIC);
+    ExReleaseRundownProtection(&Ext2Global->QueuedIrpRundown);
 }
 
 VOID
@@ -163,6 +164,14 @@ Ext2StartFloppyFlushDpc (
         ObReferenceObject(FileObject);
     }
 
+    /* The timer/DPC/work-item chain outlives the initiating write IRP. */
+    if (!ExAcquireRundownProtection(&Ext2Global->QueuedIrpRundown)) {
+        if (FileObject) {
+            ObDereferenceObject(FileObject);
+        }
+        Ext2FreePool(Context, EXT2_FLPFLUSH_MAGIC);
+        return;
+    }
     OneSecond.QuadPart = (LONGLONG)-1*1000*1000*10;
     KeSetTimer( &Context->Timer,
                 OneSecond,
@@ -1076,7 +1085,9 @@ Ext2WriteFile(IN PEXT2_IRP_CONTEXT IrpContext)
                    for indirect files, otherwise we might get gabage data in holes */
                 {
                     if (AllocationSize.QuadPart > Last.QuadPart) {
-                        OwnsExpandTxn = Ext2JournalNestedStart(IrpContext, Vcb, 32);
+                        Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &OwnsExpandTxn);
+                        if (!NT_SUCCESS(Status))
+                            __leave;
                         IrpContext->MajorFunction += IRP_MJ_MAXIMUM_FUNCTION;
                         Status = Ext2ExpandFile(IrpContext, Vcb, Fcb->Mcb, &AllocationSize);
                         IrpContext->MajorFunction -= IRP_MJ_MAXIMUM_FUNCTION;
@@ -1102,8 +1113,15 @@ Ext2WriteFile(IN PEXT2_IRP_CONTEXT IrpContext)
                             Ext2MarkOrderedDirtyRange(Fcb,
                                                       ByteOffset.QuadPart,
                                                       ByteOffset.QuadPart + Length);
-                            Ext2JournalStop(IrpContext, Vcb);
-                            OwnsExpandTxn = FALSE;
+                            {
+                                NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+                                OwnsExpandTxn = FALSE;
+                                if (!NT_SUCCESS(StopStatus)) {
+                                    if (NT_SUCCESS(Status))
+                                        Status = StopStatus;
+                                    __leave;
+                                }
+                            }
                         }
 
                         if (AllocationSize.QuadPart > Last.QuadPart) {
@@ -1381,7 +1399,11 @@ Ext2WriteFile(IN PEXT2_IRP_CONTEXT IrpContext)
              * by the time a commit can see this transaction's buffers.  The
              * success-path set at the bottom of this block runs too late. */
             SetLongFlag(Fcb->Flags, FCB_FILE_MODIFIED);
-            Ext2JournalStop(IrpContext, Vcb);
+            {
+                NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+                if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+                    Status = StopStatus;
+            }
             OwnsExpandTxn = FALSE;
         }
 

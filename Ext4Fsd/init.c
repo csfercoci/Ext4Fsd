@@ -65,6 +65,48 @@ DriverUnload (IN PDRIVER_OBJECT DriverObject)
     DEBUG(DL_FUN, ( "Ext2Fsd: Unloading routine.\n"));
 
     /*
+     * Unregister as file system FIRST: no new mounts can arrive after this,
+     * and the I/O manager drops its references to our control devices.
+     * Without this IopUnloadDriver never completes (devices stay registered)
+     * and the service hangs STOP_PENDING. Ext2PrepareToUnload (devctl.c)
+     * also unregisters, but nothing ever sends its IOCTL - DriverUnload
+     * must be self-sufficient.
+     */
+    /*
+     * Ext2PrepareToUnload already unregistered these. A second
+     * IoUnregisterFileSystem on a device that is not in the FS queue
+     * is illegal.
+     */
+    /*
+     * Serialize with Ext2PrepareToUnload (devctl.c), which unregisters
+     * under the same resource. The reapers take this resource shared and
+     * release it before sleeping, so acquiring it exclusive here cannot
+     * deadlock against them.
+     */
+    ExAcquireResourceExclusiveLite(&Ext2Global->Resource, TRUE);
+    if (!FlagOn(Ext2Global->Flags, EXT2_UNLOAD_PENDING)) {
+        SetLongFlag(Ext2Global->Flags, EXT2_UNLOAD_PENDING);
+        if (Ext2Global->DiskdevObject) {
+            IoUnregisterFileSystem(Ext2Global->DiskdevObject);
+        }
+        if (Ext2Global->CdromdevObject) {
+            IoUnregisterFileSystem(Ext2Global->CdromdevObject);
+        }
+    }
+    ExReleaseResourceLite(&Ext2Global->Resource);
+
+    /* In-flight dispatches can still mount a volume or queue more work. */
+    ExWaitForRundownProtectionRelease(&Ext2Global->ActiveIrpRundown);
+
+    /*
+     * ExQueueWorkItem does not join its callback. Once rundown starts,
+     * Ext2QueueRequest completes would-be queued IRPs with an error; wait
+     * for work already queued/running before destroying any volume.
+     * Reapers stay alive until those requests have finished.
+     */
+    ExWaitForRundownProtectionRelease(&Ext2Global->QueuedIrpRundown);
+
+    /*
      *  stop reaper threads before tearing down Ext2Global (they reference it)
      */
     Ext2StopReaper(&Ext2Global->SyncReaper);
@@ -95,9 +137,9 @@ DriverUnload (IN PDRIVER_OBJECT DriverObject)
              * Ext2FlushVolume: those paths acquire Fcb->MainResource
              * internally, and a thread holding Fcb->MainResource while
              * waiting for Vcb->MainResource would deadlock ABBA.
-             * We flush without MainResource (the flush paths are safe
-             * with concurrent I/O as long as we hold Ext2Global->Resource
-             * to prevent new VCB creation).
+             * We flush without MainResource. Active dispatches and queued
+             * IRPs have been drained above; the global resource serializes
+             * this pass with VCB list changes.
              */
             Ext2FlushFiles(NULL, Vcb, FALSE);
             Ext2FlushVolume(NULL, Vcb, FALSE);
@@ -134,8 +176,28 @@ DriverUnload (IN PDRIVER_OBJECT DriverObject)
     ExDeleteLookasideListEx(&(Ext2Global->Ext2FcbLookasideList));
     ExDeleteLookasideListEx(&(Ext2Global->Ext2IrpContextLookasideList));
 
-    ObDereferenceObject(Ext2Global->DiskdevObject);
-    ObDereferenceObject(Ext2Global->CdromdevObject);
+    /*
+     * Delete the control device objects. IoDeleteDevice (not
+     * ObDereferenceObject) removes them from DriverObject->DeviceObject -
+     * IopUnloadDriver requires that list to be empty or unload fails and
+     * the service stays STOP_PENDING.
+     */
+    /*
+     * DriverEntry does IoRegisterFileSystem + ObReferenceObject.
+     * IoDeleteDevice drops only the IoCreateDevice reference. The extra
+     * ObReferenceObject must be released or the device (and the driver
+     * object it references) never go away and unload stays STOP_PENDING.
+     */
+    if (Ext2Global->DiskdevObject) {
+        ObDereferenceObject(Ext2Global->DiskdevObject);
+        IoDeleteDevice(Ext2Global->DiskdevObject);
+        Ext2Global->DiskdevObject = NULL;
+    }
+    if (Ext2Global->CdromdevObject) {
+        ObDereferenceObject(Ext2Global->CdromdevObject);
+        IoDeleteDevice(Ext2Global->CdromdevObject);
+        Ext2Global->CdromdevObject = NULL;
+    }
 
     /* cleanup journal related caches */
     UNLOAD_MODULE(journal_exit);
@@ -505,10 +567,7 @@ DriverEntry (
     int                         rc = 0;
     BOOLEAN                     linux_lib_inited = FALSE;
     BOOLEAN                     journal_module_inited = FALSE;
-    BOOLEAN                     fcbReaperStarted = FALSE;
-    BOOLEAN                     mcbReaperStarted = FALSE;
-    BOOLEAN                     bhReaperStarted  = FALSE;
-    BOOLEAN                     syncReaperStarted = FALSE;
+    BOOLEAN                     fsRegistered = FALSE;
 
     /* Verity super block ... */
     ASSERT(sizeof(EXT2_SUPER_BLOCK) == 1024);
@@ -560,6 +619,8 @@ DriverEntry (
 
     InitializeListHead(&(Ext2Global->VcbList));
     ExInitializeResourceLite(&(Ext2Global->Resource));
+    ExInitializeRundownProtection(&(Ext2Global->ActiveIrpRundown));
+    ExInitializeRundownProtection(&(Ext2Global->QueuedIrpRundown));
 
     /* query registry settings */
     Ext2QueryRegistrySettings(RegistryPath);
@@ -596,45 +657,41 @@ DriverEntry (
         goto errorout;
     }
 
+    /*
+     * Start the reaper threads. No inline unwind here: errorout joins
+     * every reaper that has a thread (ThreadHandle != NULL), including
+     * one whose start returned an error after the thread was created
+     * (2s Engine wait timeout).
+     */
     Status= Ext2StartReaper(
                 &Ext2Global->FcbReaper,
                 Ext2FcbReaperThread);
     if (!NT_SUCCESS(Status)) {
         goto errorout;
     }
-    fcbReaperStarted = TRUE;
 
     /* start resource reaper thread */
     Status= Ext2StartReaper(
                 &Ext2Global->McbReaper,
                 Ext2McbReaperThread);
     if (!NT_SUCCESS(Status)) {
-        Ext2StopReaper(&Ext2Global->FcbReaper);
         goto errorout;
     }
-    mcbReaperStarted = TRUE;
 
     Status= Ext2StartReaper(
                 &Ext2Global->bhReaper,
                 Ext2bhReaperThread);
     if (!NT_SUCCESS(Status)) {
-        Ext2StopReaper(&Ext2Global->FcbReaper);
-        Ext2StopReaper(&Ext2Global->McbReaper);
         goto errorout;
     }
-    bhReaperStarted = TRUE;
 
     /* start periodic sync thread (commits journal + flushes metadata) */
     Status= Ext2StartReaper(
                 &Ext2Global->SyncReaper,
                 Ext2SyncReaperThread);
     if (!NT_SUCCESS(Status)) {
-        Ext2StopReaper(&Ext2Global->FcbReaper);
-        Ext2StopReaper(&Ext2Global->McbReaper);
-        Ext2StopReaper(&Ext2Global->bhReaper);
         goto errorout;
     }
-    syncReaperStarted = TRUE;
 
 #ifdef _PNP_POWER_
     DiskdevObject->DeviceObjectExtension->PowerControlNeeded = FALSE;
@@ -674,11 +731,11 @@ DriverEntry (
     DriverObject->MajorFunction[IRP_MJ_PNP]                 = Ext2BuildRequest;
 #endif //(_WIN32_WINNT >= 0x0500)
 
-#if EXT2_UNLOAD
-    DriverObject->DriverUnload                              = DriverUnload;
-#else
+    /* A mounted filesystem can retain file objects, cache callbacks and
+     * asynchronous work beyond dispatch rundown. DriverUnload cannot
+     * safely force-destroy those volumes. Require a reboot for replacement
+     * until a complete volume-lifetime protocol is implemented and tested. */
     DriverObject->DriverUnload                              = NULL;
-#endif
 
     //
     // Initialize the fast I/O entry points
@@ -856,6 +913,7 @@ DriverEntry (
 
     IoRegisterFileSystem(CdromdevObject);
     ObReferenceObject(CdromdevObject);
+    fsRegistered = TRUE;
 
     /*
      * Register for system shutdown notification.  Without this the I/O
@@ -874,24 +932,39 @@ errorout:
     if (!NT_SUCCESS(Status)) {
 
         /*
-         *  stop reaper threads (the ones that were successfully started)
+         *  stop reaper threads: gate on ThreadHandle, not a started flag.
+         *  Ext2StartReaper can fail AFTER the thread was created (2s
+         *  Engine wait timeout); that thread must be joined too or
+         *  Ext2Global is freed while it still runs. NULL ThreadHandle
+         *  is a no-op; a reaper whose start never ran has no initialized
+         *  Wait event, so only reapers with a handle are stopped.
          */
-        if (syncReaperStarted) {
-            Ext2StopReaper(&Ext2Global->SyncReaper);
-        }
-        if (bhReaperStarted) {
-            Ext2StopReaper(&Ext2Global->bhReaper);
-        }
-        if (mcbReaperStarted) {
-            Ext2StopReaper(&Ext2Global->McbReaper);
-        }
-        if (fcbReaperStarted) {
-            Ext2StopReaper(&Ext2Global->FcbReaper);
+        if (Ext2Global) {
+            if (Ext2Global->SyncReaper.ThreadHandle) {
+                Ext2StopReaper(&Ext2Global->SyncReaper);
+            }
+            if (Ext2Global->bhReaper.ThreadHandle) {
+                Ext2StopReaper(&Ext2Global->bhReaper);
+            }
+            if (Ext2Global->McbReaper.ThreadHandle) {
+                Ext2StopReaper(&Ext2Global->McbReaper);
+            }
+            if (Ext2Global->FcbReaper.ThreadHandle) {
+                Ext2StopReaper(&Ext2Global->FcbReaper);
+            }
         }
 
         /*
          *  cleanup resources ...
          */
+
+        if (fsRegistered) {
+            IoUnregisterFileSystem(DiskdevObject);
+            IoUnregisterFileSystem(CdromdevObject);
+            /* balance ObReferenceObject() taken after IoRegisterFileSystem */
+            ObDereferenceObject(DiskdevObject);
+            ObDereferenceObject(CdromdevObject);
+        }
 
         if (Ext2Global) {
             ExDeleteResourceLite(&Ext2Global->Resource);

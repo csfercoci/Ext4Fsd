@@ -1,0 +1,239 @@
+Opened log file 'C:\dev\Ext4Fsd\dumps\an_091326-15843-01.txt'
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.016 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.078 seconds
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\091326-15843-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+WARNING: Empty Dump Data Extension block was ignored
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff806`76400000 PsLoadedModuleList = 0xfffff806`772f53d0
+Debug session time: Sun Sep 13 12:33:46.605 2026 (UTC + 2:00)
+System Uptime: 0 days 0:00:56.598
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+...........
+Loading User Symbols
+PEB is paged out (Peb.Ldr = 00000040`099af018).  Type ".hh dbgerr001" for details
+Loading unloaded module list
+.........................
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+For analysis of this file, run !analyze -v
+3: kd> .reload /f Ext2Fsd.sys; .bugcheck; kv 50; lmvm Ext2Fsd; q
+Bugcheck code 00000034
+Arguments 00000000`00000fe3 ffffffff`c0000420 00000000`00000000 00000000`00000000
+Child-SP          RetAddr               : Args to Child                                                           : Call Site
+ffffb285`a1036468 fffff806`767bccf7     : 00000000`00000034 00000000`00000fe3 ffffffff`c0000420 00000000`00000000 : nt!KeBugCheckEx
+ffffb285`a1036470 fffff806`767bd94c     : ffffb38e`7d48b070 ffffb285`a10365c8 ffffb38e`7e051010 ffffb38e`7d48b010 : nt!CcDeleteBcbs+0x147
+ffffb285`a10364e0 fffff806`76851a97     : ffffb38e`3e691010 ffffb38e`7d48b010 ffffb285`a1036610 ffffb285`a1036698 : nt!CcDeleteSharedCacheMap+0x188
+ffffb285`a1036590 fffff806`0b8f0144     : ffff9f08`ed665000 00000000`00000000 ffffb38e`3e100000 fffff806`76883500 : nt!CcUninitializeCacheMap+0x197
+ffffb285`a1036650 fffff806`0b8efe1f     : ffffb38e`7f72e250 00000000`c0000800 00000000`00000003 fffff806`0b82e1a0 : Ext2Fsd!Ext2SyncUninitializeCacheMap+0x44
+ffffb285`a10366d0 fffff806`0b8ea923     : ffffb38e`44821410 ffffb38e`7efc61b0 ffff9f08`ed214b40 ffffb38e`5a638030 : Ext2Fsd!Ext2InitializeVcb+0x205f
+ffffb285`a1036800 fffff806`0b8e879a     : ffffb38e`44821410 00000000`00000000 ffffb38e`44821410 fffff806`00000078 : Ext2Fsd!Ext2MountVolume+0x583
+ffffb285`a1036940 fffff806`0b7ec28c     : ffffb38e`44821410 fffff806`080082c9 ffffb38e`44821410 ffffb38e`65820000 : Ext2Fsd!Ext2FileSystemControl+0xfa
+ffffb285`a1036990 fffff806`0b7ec0b9     : ffffb38e`44821410 ffffb38e`7a4e45a0 00000000`00000000 00000000`00000000 : Ext2Fsd!Ext2DispatchRequest+0x18c
+ffffb285`a10369e0 fffff806`7672f8b4     : ffffb38e`44cd2c90 ffffb38e`7a4e45a0 ffffb38e`44d1bd80 ffffb38e`7e3c0d90 : Ext2Fsd!Ext2BuildRequest+0xf9
+ffffb285`a1036a30 fffff806`080684c3     : ffffb38e`00000000 00000000`00000000 00000000`00000000 00000000`00000000 : nt!IofCallDriver+0x84
+ffffb285`a1036a70 fffff806`08067f76     : 00000000`00000000 00000000`00000000 ffffb38e`7e04f010 ffffb38e`7e3c0d90 : FLTMGR!FltpFsControlMountVolume+0x2a3
+ffffb285`a1036b60 fffff806`7672f8b4     : 00000000`00000001 ffffb38e`5a638030 fffff806`7738c8b0 ffffb38e`7a4e45a0 : FLTMGR!FltpFsControl+0x426
+ffffb285`a1036c10 fffff806`76e3fde4     : ffffb285`a1036d50 ffffb38e`5a5ab9f0 00000000`00000001 ffffb38e`5a638030 : nt!IofCallDriver+0x84
+ffffb285`a1036c50 fffff806`7668425f     : ffffb38e`7bfcaa30 ffffb38e`7bfcaa30 00000000`00000000 ffffb38e`7d74c540 : nt!IopMountVolume+0x2b0
+ffffb285`a1036da0 fffff806`76ca1825     : 00000000`00000025 00000000`00000000 ffffb285`a10370b0 ffffb38e`5a5ab9f0 : nt!IopCheckVpbMounted+0x30f
+ffffb285`a1036e00 fffff806`76c9f97d     : fffff806`76ca1430 00000000`00000040 00000000`00000001 ffffb285`a10371e8 : nt!IopParseDevice+0x3f5
+ffffb285`a1036fb0 fffff806`76c9d9e4     : ffffb38e`7d74c501 ffffb285`a10371e8 00000000`00000040 ffffb38e`3e52bef0 : nt!ObpLookupObjectName+0xbcd
+ffffb285`a1037160 fffff806`76cae68e     : 00000000`00000000 ffffb38e`7bfcaa30 00000000`00000001 00000000`00000000 : nt!ObOpenObjectByNameEx+0x224
+ffffb285`a1037290 fffff806`76cae1a9     : 00000040`09e7bc18 00000000`00100180 00000040`09e7bc20 00000040`09e7bc50 : nt!IopCreateFile+0x4d6
+ffffb285`a1037360 fffff806`76ac1858     : ffffb38e`731bd080 00000000`0000028c ffffb285`a10374e0 00000000`00000000 : nt!NtCreateFile+0x79
+ffffb285`a10373f0 00007ffc`21ce1864     : 00000000`00000000 00000000`00000000 00000000`00000000 00000000`00000000 : nt!KiSystemServiceCopyEnd+0x28 (TrapFrame @ ffffb285`a1037460)
+00000040`09e7bba8 00000000`00000000     : 00000000`00000000 00000000`00000000 00000000`00000000 00000000`00000000 : 0x00007ffc`21ce1864
+start             end                 module name
+fffff806`0b7e0000 fffff806`0b8fd000   Ext2Fsd    (private pdb symbols)  c:\dev\ext4fsd\ext4fsd\debug\x64\Ext2Fsd.pdb
+    Loaded symbol image file: Ext2Fsd.sys
+    Mapped memory image file: c:\dev\ext4fsd\dumps\bin\Ext2Fsd.sys
+    Image path: Ext2Fsd.sys
+    Image name: Ext2Fsd.sys
+    Timestamp:        Sun Sep  6 19:10:59 2026 (6A9D9EA3)
+    CheckSum:         00122B8B
+    ImageSize:        0011D000
+    File version:     0.71.0.0
+    Product version:  0.71.0.0
+    File flags:       0 (Mask 3F)
+    File OS:          40004 NT Win32
+    File type:        3.8 Driver
+    File date:        00000000.00000000
+    Translations:     0409.04b0
+    Information from resource tables:
+        CompanyName:      Ext2Fsd Group (www.ext2fsd.com)
+        ProductName:      Ext4 File System Driver
+        InternalName:     Ext2Fsd.sys
+        OriginalFilename: Ext2Fsd.sys
+        ProductVersion:   0.71.0.0
+        FileVersion:      0.71.0.0
+        PrivateBuild:     
+        SpecialBuild:     
+        FileDescription:  Ext4 File System Driver for Windows
+        LegalCopyright:   Copyright (C) 2002-2017 Matt Wu <matt@ext2fsd.com>
+        LegalTrademarks:  
+        Comments:         Bo Branten <bosse@accum.se>
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'

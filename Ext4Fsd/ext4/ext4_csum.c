@@ -199,21 +199,15 @@ __u32 crc32c(__u32 crc, const __u8 *data, unsigned int length)
 
 /*
  * Safe CRC32C wrapper for Windows kernel.
- *
- * A buffer_head's b_data can become stale (freed/reused) between the time the
- * caller obtains it and the CRC32 instruction dereferences it — particularly
- * in the journal recovery and commit paths.  A raw CRC32 on an invalid pointer
- * triggers BugCheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA).
- *
- * __try/__except catches the page-fault and returns the seed CRC unchanged so
- * the caller sees a checksum mismatch instead of a BSOD.  The caller (e.g.
- * jbd2_descriptor_block_csum_verify) will then report -EFSBADCRC and the
- * journal path handles it gracefully.
+ * Callers must retain valid buffer storage, and __try/__except ensures a
+ * malformed/truncated buffer produces a checksum mismatch instead of BugCheck 0x50.
  */
 __u32 ext4_chksum(struct ext4_sb_info *sbi, __u32 crc,
 			      const void *buffer, unsigned int length)
 {
     __u32 result = crc;
+
+    UNREFERENCED_PARAMETER(sbi);
 
     if (!buffer || !length)
         return crc;
@@ -223,8 +217,6 @@ __u32 ext4_chksum(struct ext4_sb_info *sbi, __u32 crc,
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         DEBUG(DL_ERR, ("ext4_chksum: EXCEPTION 0x%08X reading buffer %p len %u\n",
                        GetExceptionCode(), buffer, length));
-        /* Return the seed CRC unchanged — callers that compare against a
-         * stored checksum will see a mismatch and handle it as -EFSBADCRC. */
         result = crc;
     }
 
@@ -243,7 +235,6 @@ __u32 ext4_chksum_batch(struct ext4_sb_info *sbi, __u32 crc,
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             DEBUG(DL_ERR, ("ext4_chksum_batch: EXCEPTION 0x%08X buf[%d]=%p len=%u\n",
                            GetExceptionCode(), i, buffers[i], lengths[i]));
-            /* Keep running CRC — caller will detect mismatch */
         }
     }
     return crc;
@@ -819,10 +810,15 @@ int ext4_xattr_block_csum_verify(struct inode *inode,
 	int ret = 1;
 
 	if (ext4_has_feature_metadata_csum(inode->i_sb)) {
-		lock_buffer(bh);
+		int owned = buffer_lock_owned(bh);
+		/* lock_buffer's legacy contention path does not wait. Do not
+		 * checksum bytes while another thread is modifying the buffer. */
+		if (!owned && !try_lock_buffer(bh))
+			return 0;
 		ret = (hdr->h_checksum == ext4_xattr_block_csum(inode,
 							bh->b_blocknr, hdr));
-		unlock_buffer(bh);
+		if (!owned)
+			unlock_buffer(bh);
 	}
 	return ret;
 }

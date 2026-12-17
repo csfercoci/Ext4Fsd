@@ -98,7 +98,7 @@ Ext2ProcessEntry(
 
     *EntrySize = 0;
     NameLength = pName->Length;
-    if (NameLength > MAX_PATH) {
+    if (NameLength > MAX_PATH * sizeof(WCHAR)) {
         return STATUS_NAME_TOO_LONG;
     }
     ASSERT((UsedLength & 7) == 0);
@@ -151,8 +151,7 @@ Ext2ProcessEntry(
         if (!Ext2LoadInodeCached(Vcb, &Inode)) {
             DEBUG(DL_ERR, ("Ext2PricessDirEntry: Loading inode %xh (%wZ) error.\n",
                            in, pName ));
-            DbgBreak();
-            Status = STATUS_SUCCESS;
+            Status = STATUS_IO_DEVICE_ERROR;
             goto errorout;
         }
 
@@ -998,7 +997,8 @@ Ext2QueryDirectory (IN PEXT2_IRP_CONTEXT IrpContext)
                             fc.efc_prev  = CEILING_ALIGNED(ULONG, fc.efc_start, 8);
                             fc.efc_start = fc.efc_prev + EntrySize;
                         } else {
-                            DbgBreak();
+                            Status = STATUS_FILE_CORRUPT_ERROR;
+                            __leave;
                         }
                     } else {
                         if (Status == STATUS_BUFFER_OVERFLOW) {

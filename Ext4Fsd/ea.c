@@ -273,7 +273,7 @@ Ext2QueryEa (
 
 				// Link FullEa and LastFullEa together
 				if (LastFullEa)
-					LastFullEa->NextEntryOffset = (ULONG)((PCHAR)FullEa - 
+					LastFullEa->NextEntryOffset = (ULONG)((PCHAR)FullEa -
                                                           (PCHAR)LastFullEa);
 
 				LastFullEa = FullEa;
@@ -461,6 +461,7 @@ Ext2SetEa (
 	BOOLEAN             MainResourceAcquired = FALSE;
 	BOOLEAN             FcbLockAcquired = FALSE;
 	BOOLEAN             XattrRefAcquired = FALSE;
+	BOOLEAN             OwnsTxn = FALSE;
 
 	NTSTATUS            Status = STATUS_UNSUCCESSFUL;
 
@@ -478,12 +479,22 @@ Ext2SetEa (
 			(Ccb->Identifier.Size == sizeof(EXT2_CCB)));
 		DeviceObject = IrpContext->DeviceObject;
 		Vcb = (PEXT2_VCB)DeviceObject->DeviceExtension;
+		if (IsVcbReadOnly(Vcb)) {
+			Status = STATUS_MEDIA_WRITE_PROTECTED;
+			__leave;
+		}
 		Fcb = IrpContext->Fcb;
 		Mcb = Fcb->Mcb;
 		Irp = IrpContext->Irp;
 		IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
 		Irp->IoStatus.Information = 0;
+
+		/* No EA mutation is safe until live metadata changes can be undone. */
+		if (IrpSp->MajorFunction == IRP_MJ_SET_EA) {
+			Status = STATUS_NOT_SUPPORTED;
+			__leave;
+		}
 
 		//
 		// Receive input parameter from caller
@@ -514,6 +525,13 @@ Ext2SetEa (
 			__leave;
 		}
 		MainResourceAcquired = TRUE;
+
+		if (!IrpContext->Handle) {
+			Status = Ext2JournalStart(IrpContext, Vcb, 32);
+			if (!NT_SUCCESS(Status))
+				__leave;
+			OwnsTxn = IrpContext->Handle != NULL;
+		}
 
 		Status = Ext2WinntError(ext4_fs_get_xattr_ref(IrpContext, Vcb, Fcb->Mcb, &xattr_ref));
 		if (!NT_SUCCESS(Status)) {
@@ -582,6 +600,11 @@ Ext2SetEa (
 				ext4_fs_put_xattr_ref(&xattr_ref);
 			} else
 				Status = Ext2WinntError(ext4_fs_put_xattr_ref(&xattr_ref));
+		}
+		if (OwnsTxn) {
+			NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+			if (NT_SUCCESS(Status))
+				Status = StopStatus;
 		}
 
 		if (FcbLockAcquired) {

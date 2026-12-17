@@ -36,6 +36,10 @@ Ext2MapExtent(
     struct buffer_head bh_got = {0};
     int    flags, rc;
 	ULONG max_blocks = 0;
+    handle_t *handle = IrpContext ? IrpContext->Handle : NULL;
+
+    if (Alloc && EXT4_SB(&Vcb->sb)->s_journal && !handle)
+        return STATUS_INVALID_DEVICE_STATE;
 
     memset(&bh_got, 0, sizeof(struct buffer_head));
     eh = get_ext4_header(&Mcb->Inode);
@@ -43,7 +47,9 @@ Ext2MapExtent(
     if (eh->eh_magic != EXT4_EXT_MAGIC) {
         if (Alloc) {
             /* now initialize inode extent root node */
-            ext4_ext_tree_init(IrpContext, NULL, &Mcb->Inode);
+            rc = ext4_ext_tree_init(IrpContext, handle, &Mcb->Inode);
+            if (rc < 0)
+                return Ext2WinntError(rc);
         } else {
             /* return empty-mapping when inode extent isn't initialized */
             if (Block)
@@ -80,7 +86,7 @@ Ext2MapExtent(
 
     if ((rc = ext4_ext_get_blocks(
                             IrpContext,
-                            NULL,
+                            handle,
                             &Mcb->Inode,
                             Index,
                             max_blocks,
@@ -90,8 +96,8 @@ Ext2MapExtent(
         DEBUG(DL_ERR, ("Block insufficient resources, err: %d\n", rc));
         return Ext2WinntError(rc);
     }
-    if (Alloc)
-        Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+    if (Alloc && !Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode))
+        return STATUS_UNEXPECTED_IO_ERROR;
     if (Number)
         *Number = rc ? rc : 1;
     if (Block)
@@ -114,8 +120,12 @@ Ext2DoExtentExpand(
     EXT4_EXTENT_HEADER *eh;
     struct buffer_head bh_got;
     int    rc, flags;
+    handle_t *handle = IrpContext ? IrpContext->Handle : NULL;
 
-    if (IsMcbDirectory(Mcb) || IrpContext->MajorFunction == IRP_MJ_WRITE) {
+    if (EXT4_SB(&Vcb->sb)->s_journal && !handle)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    if (IsMcbDirectory(Mcb) || !IrpContext || IrpContext->MajorFunction == IRP_MJ_WRITE) {
         flags = EXT4_GET_BLOCKS_IO_CONVERT_EXT;
     } else {
         flags = EXT4_GET_BLOCKS_IO_CREATE_EXT;
@@ -125,10 +135,12 @@ Ext2DoExtentExpand(
     eh = get_ext4_header(&Mcb->Inode);
 
     if (eh->eh_magic != EXT4_EXT_MAGIC) {
-        ext4_ext_tree_init(IrpContext, NULL, &Mcb->Inode);
+        rc = ext4_ext_tree_init(IrpContext, handle, &Mcb->Inode);
+        if (rc < 0)
+            return Ext2WinntError(rc);
     }
 
-    if ((rc = ext4_ext_get_blocks( IrpContext, NULL, &Mcb->Inode, Index,
+    if ((rc = ext4_ext_get_blocks( IrpContext, handle, &Mcb->Inode, Index,
                                   *Number, &bh_got, 1, flags)) < 0) {
         DEBUG(DL_ERR, ("Expand Block insufficient resources, Number: %u,"
                        " err: %d\n", *Number, rc));
@@ -158,6 +170,9 @@ Ext2ExpandExtent(
     ULONG Count = 0, Number = 0, Block = 0;
     NTSTATUS Status = STATUS_SUCCESS;
 
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
+
     if (End <= Start)
         return Status;
 
@@ -167,7 +182,6 @@ Ext2ExpandExtent(
         Status = Ext2DoExtentExpand(IrpContext, Vcb, Mcb, Start + Count,
                                     &Block, &Number);
         if (!NT_SUCCESS(Status)) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
             break;
         }
         if (Number == 0) {
@@ -188,7 +202,8 @@ Ext2ExpandExtent(
     Size->QuadPart = ((LONGLONG)(Start + Count)) << BLOCK_BITS;
 
     /* save inode whatever it succeeds to expand or not */
-    Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+    if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode) && NT_SUCCESS(Status))
+        Status = STATUS_UNEXPECTED_IO_ERROR;
 
     return Status;
 }
@@ -217,7 +232,11 @@ Ext2TruncateExtent(
     /* calculate blocks to be freed */
     Extra = End - Wanted;
 
-    err = ext4_ext_truncate(IrpContext, &Mcb->Inode, Wanted);
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
+
+    err = ext4_ext_truncate(IrpContext, IrpContext ? IrpContext->Handle : NULL,
+                           &Mcb->Inode, Wanted);
     if (err == 0) {
         if (!Ext2RemoveBlockExtent(Vcb, Mcb, Wanted, Extra)) {
             ClearFlag(Mcb->Flags, MCB_ZONE_INITED);
@@ -225,7 +244,7 @@ Ext2TruncateExtent(
         }
         Extra = 0;
     } else {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
+        Status = Ext2WinntError(err);
     }
 
     if (!NT_SUCCESS(Status)) {
@@ -236,7 +255,8 @@ Ext2TruncateExtent(
         Mcb->Inode.i_size = (loff_t)(Size->QuadPart);
 
     /* Save modifications on i_blocks field and i_size field of the inode. */
-    Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+    if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode) && NT_SUCCESS(Status))
+        Status = STATUS_UNEXPECTED_IO_ERROR;
 
     return Status;
 }

@@ -3,7 +3,7 @@
 #include <linux/errno.h>
 
 /*
- * extents_bread: This function is a wrapper of CcPinRead routine.
+ * extents_bread: Read the coherent, pool-backed metadata image.
  * 
  * @sb:    the device we need to undergo buffered IO on.
  * @block: the block we want to read from.
@@ -14,11 +14,16 @@
 struct buffer_head *
 extents_bread(struct super_block *sb, sector_t block)
 {
-    return sb_getblk(sb, block);
+    struct buffer_head *bh = sb_getblk(sb, block);
+    if (bh && bh_submit_read(bh)) {
+        brelse(bh);
+        bh = NULL;
+    }
+    return bh;
 }
 
 /*
- * extents_bwrite: This function is a wrapper of CcPreparePinWrite routine.
+ * extents_bwrite: Allocate a zeroed pool-backed metadata image.
  * 
  * @sb:    the device we need to undergo buffered IO on.
  * @block: the block we want to write to.

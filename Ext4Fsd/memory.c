@@ -2124,15 +2124,9 @@ Ext2CheckSetBlock(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb, LONGLONG Block)
     }
     bh = sb_getblk(&Vcb->sb, ext4_block_bitmap(&Vcb->sb, gd));
 
-    if (group == Vcb->sbi.s_groups_count - 1) {
-        Length = (ULONG)(TOTAL_BLOCKS % BLOCKS_PER_GROUP);
-
-        /* s_blocks_count is integer multiple of s_blocks_per_group */
-        if (Length == 0)
-            Length = BLOCKS_PER_GROUP;
-    } else {
-        Length = BLOCKS_PER_GROUP;
-    }
+    Length = Ext2GroupBlockCount(TOTAL_BLOCKS, EXT2_FIRST_DATA_BLOCK,
+                                 BLOCKS_PER_GROUP, group,
+                                 Vcb->sbi.s_groups_count);
 
     if (ext4_has_feature_bigalloc(&Vcb->sb)) {
         Length = EXT4_NUM_B2C(&Vcb->sbi, Length);
@@ -2250,9 +2244,14 @@ Ext2QueryVolumeParams(IN PEXT2_VCB Vcb, IN PUNICODE_STRING Params)
 
     /* querying volume parameter string */
     RtlZeroMemory(&QueryTable[0], sizeof(RTL_QUERY_REGISTRY_TABLE) * 2);
-    QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_REQUIRED;
+    QueryTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT |
+                          RTL_QUERY_REGISTRY_REQUIRED |
+                          RTL_QUERY_REGISTRY_NOEXPAND |
+                          RTL_QUERY_REGISTRY_TYPECHECK;
     QueryTable[0].Name = UUID;
     QueryTable[0].EntryContext = &(UniName);
+    QueryTable[0].DefaultType =
+        (REG_SZ << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
     UniName.MaximumLength = 1024;
     UniName.Length = 0;
     UniName.Buffer = UniBuffer;
@@ -2355,6 +2354,15 @@ Ext2ParseRegistryVolumeParams(
         *ParamPattern[i].bExist = FALSE;
 
         for (j=0; j * sizeof(WCHAR) + Name2.Length <= Params->Length ; j++) {
+            USHORT tokenStart = j;
+
+            while (tokenStart &&
+                   (Params->Buffer[tokenStart - 1] == L' ' ||
+                    Params->Buffer[tokenStart - 1] == L'\t'))
+                tokenStart--;
+            if (tokenStart && Params->Buffer[tokenStart - 1] != L';' &&
+                Params->Buffer[tokenStart - 1] != L',')
+                continue;
 
             Name1.MaximumLength = Params->Length - j * sizeof(WCHAR);
             Name1.Length = Name2.Length;
@@ -2365,8 +2373,9 @@ Ext2ParseRegistryVolumeParams(
                         Name1.Buffer[Name2.Length/sizeof(WCHAR)] == L';' ||
                         Name1.Buffer[Name2.Length/sizeof(WCHAR)] == L','  ) {
                     *(ParamPattern[i].bExist) = TRUE;
-                } else if ((j * 2 + Name2.Length < Params->Length + 2) ||
-                           (Name1.Buffer[Name2.Length/sizeof(WCHAR)] == L'=' )) {
+                } else if (Name1.Buffer[Name2.Length/sizeof(WCHAR)] == L'=' &&
+                           ParamPattern[i].Length && ParamPattern[i].uValue &&
+                           ParamPattern[i].aValue) {
                     j += Name2.Length/sizeof(WCHAR) + 1;
                     k = 0;
                     while ( j + k < Params->Length/2 &&
@@ -2424,7 +2433,7 @@ NTSTATUS
 Ext2PerformRegistryVolumeParams(IN PEXT2_VCB Vcb)
 {
     NTSTATUS        Status;
-    UNICODE_STRING  VolumeParams;
+    UNICODE_STRING  VolumeParams = {0};
 
     Status = Ext2QueryVolumeParams(Vcb, &VolumeParams);
     if (NT_SUCCESS(Status)) {
@@ -2432,17 +2441,13 @@ Ext2PerformRegistryVolumeParams(IN PEXT2_VCB Vcb)
         /* set Vcb settings from registery */
         EXT2_VOLUME_PROPERTY3  Property;
         Ext2ParseRegistryVolumeParams(&VolumeParams, &Property);
-        Ext2ProcessVolumeProperty(Vcb, &Property, sizeof(Property));
+        Status = Ext2ProcessVolumeProperty(Vcb, &Property, sizeof(Property));
 
-    } else {
+    } else if (Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+               Status == STATUS_OBJECT_PATH_NOT_FOUND) {
 
-        /* don't support auto mount */
-        if (IsFlagOn(Ext2Global->Flags, EXT2_AUTO_MOUNT)) {
-            Status = STATUS_SUCCESS;
-        } else {
-            Status = STATUS_UNSUCCESSFUL;
-            goto errorout;
-        }
+        /* apply global defaults when no per-volume registry entry exists */
+        Status = STATUS_SUCCESS;
 
         /* set Vcb settings from Ext2Global */
         if (IsFlagOn(Ext2Global->Flags, EXT2_SUPPORT_WRITING)) {
@@ -2486,6 +2491,15 @@ Ext2PerformRegistryVolumeParams(IN PEXT2_VCB Vcb)
             RtlZeroMemory( Vcb->sHidingSuffix,
                            HIDINGPAT_LEN);
         }
+    } else {
+        /* Unexpected registry error: keep volume safely readable in RO mode
+         * with global codepage defaults instead of rejecting the mount. */
+        DEBUG(DL_WRN, ("Ext2PerformRegistryVolumeParams: registry query failed 0x%x, mounting RO\n", Status));
+        SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
+        Vcb->Codepage.PageTable = Ext2Global->Codepage.PageTable;
+        memcpy(Vcb->Codepage.AnsiName, Ext2Global->Codepage.AnsiName, CODEPAGE_MAXLEN);
+        Status = STATUS_SUCCESS;
+        goto errorout;
     }
 
 errorout:
@@ -2649,6 +2663,11 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         Vcb->OpenVolumeCount = 0;
         Vcb->OpenHandleCount = 0;
         Vcb->ReferenceCount = 0;
+        ExInitializeRundownProtection(&Vcb->JournalRundown);
+        /* Mount-time replay can abort a handle and signal the worker events
+         * before Ext2StartKjournald creates the thread. */
+        KeInitializeEvent(&Vcb->KjournaldWake, SynchronizationEvent, FALSE);
+        KeInitializeEvent(&Vcb->KjournaldDone, SynchronizationEvent, FALSE);
 
         /* initialize eresources */
         ExInitializeResourceLite(&Vcb->MainResource);
@@ -2704,7 +2723,9 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         /* initialize label in Vpb */
         Status = Ext2InitializeLabel(Vcb, sb);
         if (!NT_SUCCESS(Status)) {
-            DbgBreak();
+            DEBUG(DL_WRN, ("Ext2InitializeVcb: invalid volume label, using an empty label\n"));
+            Vcb->Vpb->VolumeLabelLength = 0;
+            Status = STATUS_SUCCESS;
         }
 
         /* check device characteristics flags */
@@ -2958,6 +2979,12 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
          * previously didn't change the revision level when setting the flags,
          * so there is a chance incompat flags are set on a rev 0 filesystem.
          */
+        /* Apply requested/global RO policy before any recovery writes. Later
+         * feature checks may only further restrict the resulting policy. */
+        Status = Ext2PerformRegistryVolumeParams(Vcb);
+        if (!NT_SUCCESS(Status))
+            __leave;
+
         features = EXT3_HAS_INCOMPAT_FEATURE(&Vcb->sb, ~EXT4_FEATURE_INCOMPAT_SUPP);
         if (features & EXT4_FEATURE_INCOMPAT_DIRDATA) {
             SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
@@ -3036,14 +3063,13 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                  * that truly makes the on-disk state inconsistent. */
 
             } else {
-                if (Ext2RecoverJournal(IrpContext, Vcb) != 0) {
-                    Status = STATUS_UNSUCCESSFUL;
+                Status = Ext2WinntError(Ext2RecoverJournal(IrpContext, Vcb));
+                if (!NT_SUCCESS(Status)) {
                     __leave;
                 }
-                Ext2ProcessOrphanList(IrpContext, Vcb);
                 /*
-                 * Set EXT4_FEATURE_INCOMPAT_RECOVER before starting the
-                 * journal so a crash/BSOD during this mount session leaves
+                 * Set EXT4_FEATURE_INCOMPAT_RECOVER before orphan replay or
+                 * starting the journal so a crash during this mount leaves
                  * the flag on-disk, forcing recovery on next mount.
                  * Ext2RecoverJournal cleared it (recover.c:153-158);
                  * we re-set it here; it will be cleared on clean unmount
@@ -3053,7 +3079,18 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                 if (!ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
                     SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
                                 EXT4_FEATURE_INCOMPAT_RECOVER);
-                    Ext2SaveSuper(IrpContext, Vcb);
+                    if (!Ext2SaveSuper(IrpContext, Vcb)) {
+                        Status = STATUS_IO_DEVICE_ERROR;
+                        __leave;
+                    }
+                }
+                Status = Ext2WinntError(sync_blockdev(&Vcb->bd));
+                if (!NT_SUCCESS(Status)) {
+                    __leave;
+                }
+                Status = Ext2ProcessOrphanList(IrpContext, Vcb);
+                if (!NT_SUCCESS(Status)) {
+                    __leave;
                 }
                 Status = Ext2StartKjournald(Vcb);
                 if (!NT_SUCCESS(Status)) {
@@ -3072,15 +3109,13 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                            FILE_ATTRIBUTE_DIRECTORY
                        );
         if (!Vcb->McbTree) {
-            DbgBreak();
-            Status = STATUS_UNSUCCESSFUL;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
             __leave;
         }
 
         Vcb->sb.s_root = Ext2BuildEntry(Vcb, NULL, &RootNode);
         if (!Vcb->sb.s_root) {
-            DbgBreak();
-            Status = STATUS_UNSUCCESSFUL;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
             __leave;
         }
         Vcb->sb.s_root->d_sb = &Vcb->sb;
@@ -3092,8 +3127,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         Vcb->McbTree->Inode.i_sb = &Vcb->sb;
         if (!Ext2LoadInode(Vcb, &Vcb->McbTree->Inode)) {
             DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED Ext2LoadInode(root) failed\n"));
-            DbgBreak();
-            Status = STATUS_CANT_WAIT;
+            Status = STATUS_IO_DEVICE_ERROR;
             __leave;
         }
 
@@ -3114,9 +3148,6 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         /* get anything doen, then refer target device */
         ObReferenceObject(Vcb->TargetDeviceObject);
 
-        /* query parameters from registry */
-        Ext2PerformRegistryVolumeParams(Vcb);
-
         SetLongFlag(Vcb->Flags, VCB_INITIALIZED);
 
         DEBUG(DL_INF, ("Ext2InitializeVcb: SUCCESS volume mounted\n"));
@@ -3130,6 +3161,10 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
              * must be stopped before any VCB/cache/resource teardown. */
             Ext2TearDownJournal(Vcb, FALSE);
 
+            if (Vcb->JournalTeardownLeaked) {
+                /* The mount caller must retain the device and superblock too. */
+                ObReferenceObject(Vcb->TargetDeviceObject);
+            } else {
             /* Release every pinned buffer head (journal superblock, group
              * descriptors, bitmaps read during the failed mount) BEFORE
              * the stream cache map uninit below and BEFORE bd_bh_cache is
@@ -3197,6 +3232,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                 ExDeleteResourceLite(&Vcb->MainResource);
                 ExDeleteResourceLite(&Vcb->PagingIoResource);
             }
+            }
         }
     }
 
@@ -3211,12 +3247,21 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
  * Vcb->SectionObject.  Both are broken after Ext2TearDownStream has
  * uninitialized the cache map (Vcb->Volume == NULL).
  *
- * Ordering (Linux ext4_put_super()): stop the commit thread, flush any
- * deferred handles, then mark the journal empty (jbd2_journal_destroy
- * writes journal sb s_start=0) BEFORE clearing NEEDS_RECOVERY in the fs
+ * Ordering: stop the commit thread, close admission and drain all
+ * JournalRundown users (Ext2JournalRundownBounded), flush deferred handles,
+ * release every pending-free entry and its
+ * bitmap pin, then mark the journal empty (jbd2_journal_destroy writes
+ * journal sb s_start=0) BEFORE clearing NEEDS_RECOVERY in the fs
  * superblock.  Clearing the flag first would leave a window where a
  * crash before the journal is marked empty skips replay of committed
  * transactions on the next mount.
+ *
+ * Ext2CheckDismount drops its local VCB/global acquisitions before calling
+ * stream teardown, but an outer caller may still hold the global resource.
+ * Worker join and checkpoint mutex acquisition can block before the rundown
+ * timeout, and the rundown implementation does not yet establish a bounded
+ * VCB-wide lifetime barrier. Do not rely on this path as a deadlock-free
+ * protocol until all callers and references participate in that barrier.
  */
 static VOID
 Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount)
@@ -3227,7 +3272,7 @@ Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount)
     int        flush_err;
     int        destroy_err;
 
-    if (!journal)
+    if (!journal || Vcb->JournalTeardownLeaked)
         return;
 
     jcb = (PEXT2_MCB)Vcb->sbi.s_journal_mcb;
@@ -3235,16 +3280,40 @@ Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount)
     /* Stop and join kjournald before draining or destroying its journal. */
     Ext2StopKjournald(Vcb);
 
-    /* The teardown owner performs the only final FIFO drain, so failures
-     * cannot be hidden by a worker-side drain that already discarded it. */
+    /*
+     * Close journal admission permanently and drain every JournalRundown
+     * reference (active handles, force-commit waiters, pending-free
+     * masking, abort-status probes) BEFORE detaching or destroying the
+     * journal.  The wait is bounded: a wedged reference holder must leak
+     * every resource reachable by a late user instead of freeing it.
+     */
+    if (!Ext2JournalRundownBounded(Vcb, EXT2_JOURNAL_RUNDOWN_TIMEOUT_SECONDS)) {
+        DEBUG(DL_ERR, ("Ext4Fsd: journal rundown timed out, Vcb=%p journal=%p "
+                       "- retaining volume and journal, NEEDS_RECOVERY stays set\n",
+                       Vcb, journal));
+        InterlockedCompareExchange(&Vcb->JournalCommitError, -EIO, 0);
+        InterlockedCompareExchange(&Vcb->JournalFatalError, -EIO, 0);
+        InterlockedExchange(&Vcb->JournalTeardownLeaked, 1);
+        return;
+    }
+
+    /* No admitted handle can race this final FIFO drain. */
     flush_err = Ext2JournalFlushPending(Vcb);
     if (flush_err && !is_journal_aborted(journal)) {
-        /* A requeued handle is about to be discarded; never mark this
-         * journal clean or let a later mount skip recovery. */
         __jbd2_journal_abort_hard(journal);
     }
 
     aborted = (BOOLEAN)is_journal_aborted(journal);
+
+    /*
+     * All admitted users are gone: release every pending-free entry and
+     * its bitmap pin now.  Aborted cohorts retain these until this point
+     * (releasing earlier would race mask_pending_frees users and the
+     * allocator's pending-free masking); this closes the abort leak.
+     * The mount init-failure release in jbd2_journal_init_* err_cleanup
+     * is unaffected.
+     */
+    ext2_journal_release_pending_frees(journal, 0, 1);
 
     /* Mark the journal empty before clearing NEEDS_RECOVERY. */
     Vcb->sbi.s_journal = NULL;
@@ -3259,32 +3328,19 @@ Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount)
     /* Only a clean, fully successful teardown may clear NEEDS_RECOVERY. */
     if (CleanUnmount && !flush_err && !destroy_err && !aborted &&
         ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
-        LARGE_INTEGER SbOffset;
-        IO_STATUS_BLOCK SbIoStatus;
+        BOOLEAN ClearSaved;
 
-        SbOffset.QuadPart = SUPER_BLOCK_OFFSET; /* 0x400 */
         ClearLongFlag(Vcb->SuperBlock->s_feature_incompat,
                       EXT4_FEATURE_INCOMPAT_RECOVER);
-        if (!Ext2SaveSuper(NULL, Vcb)) {
+        ClearSaved = Ext2SaveSuper(NULL, Vcb);
+        /* Cache writeback alone is not a device durability barrier. */
+        if (!ClearSaved || sync_blockdev(&Vcb->bd)) {
+            /* The clear may have reached cache or disk only partially.
+             * Restore recovery state before tearing down the stream. */
             SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
                         EXT4_FEATURE_INCOMPAT_RECOVER);
-        } else {
-            /* Flush the fs superblock so the cleared flag is durable. */
-            RtlZeroMemory(&SbIoStatus, sizeof(SbIoStatus));
-            CcFlushCache(&Vcb->SectionObject, &SbOffset,
-                         sizeof(EXT2_SUPER_BLOCK), &SbIoStatus);
-            if (!NT_SUCCESS(SbIoStatus.Status)) {
-                /* The clear may have reached the cache but not disk.  Put
-                 * the recovery bit back into the same cached superblock and
-                 * retry its persistence before the stream is torn down. */
-                SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
-                            EXT4_FEATURE_INCOMPAT_RECOVER);
-                if (Ext2SaveSuper(NULL, Vcb)) {
-                    RtlZeroMemory(&SbIoStatus, sizeof(SbIoStatus));
-                    CcFlushCache(&Vcb->SectionObject, &SbOffset,
-                                 sizeof(EXT2_SUPER_BLOCK), &SbIoStatus);
-                }
-            }
+            if (Ext2SaveSuper(NULL, Vcb))
+                sync_blockdev(&Vcb->bd);
         }
     }
 }
@@ -3305,6 +3361,8 @@ Ext2TearDownStream(IN PEXT2_VCB Vcb)
      * is uninitialized below.
      */
     Ext2TearDownJournal(Vcb, TRUE);
+    if (Vcb->JournalTeardownLeaked)
+        return;
 
     /*
      * Release every pinned buffer head BEFORE uninitializing the stream
@@ -3333,7 +3391,7 @@ Ext2TearDownStream(IN PEXT2_VCB Vcb)
     }
 }
 
-VOID
+BOOLEAN
 Ext2DestroyVcb (IN PEXT2_VCB Vcb)
 {
     ASSERT(Vcb != NULL);
@@ -3345,6 +3403,8 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
     if (Vcb->Volume) {
         Ext2TearDownStream(Vcb);
     }
+    if (Vcb->JournalTeardownLeaked)
+        return FALSE;
     ASSERT(NULL == Vcb->Volume);
 
     FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
@@ -3396,8 +3456,10 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
     ExDeleteResourceLite(&Vcb->MainResource);
 
     DEBUG(DL_DBG, ("Ext2DestroyVcb: DevObject=%p Vcb=%p\n", Vcb->DeviceObject, Vcb));
-    IoDeleteDevice(Vcb->DeviceObject);
     DEC_MEM_COUNT(PS_VCB, Vcb->DeviceObject, sizeof(EXT2_VCB));
+    /* Vcb lives in the device extension and is invalid after this call. */
+    IoDeleteDevice(Vcb->DeviceObject);
+    return TRUE;
 }
 
 /* uninitialize cache map */
@@ -3703,6 +3765,7 @@ Ext2QueryUnusedBH(PEXT2_VCB Vcb, PLIST_ENTRY head)
 {
     struct buffer_head *bh = NULL;
     PLIST_ENTRY         next = NULL;
+    PLIST_ENTRY         last;
     LARGE_INTEGER       start, now;
     LONGLONG            DropGrace = (LONGLONG)10*1000*1000*15;
     LONGLONG            MaxAge = (LONGLONG)10*1000*1000*180;
@@ -3711,6 +3774,7 @@ Ext2QueryUnusedBH(PEXT2_VCB Vcb, PLIST_ENTRY head)
     KeQuerySystemTime(&start);
 
     ExAcquireResourceExclusiveLite(&Vcb->bd.bd_bh_lock, TRUE);
+    last = Vcb->bd.bd_bh_free.Blink;
 
     while (!IsListEmpty(&Vcb->bd.bd_bh_free)) {
 
@@ -3724,7 +3788,34 @@ Ext2QueryUnusedBH(PEXT2_VCB Vcb, PLIST_ENTRY head)
         if (atomic_read(&bh->b_count)) {
             InitializeListHead(&bh->b_link);
             /* to be inserted by brelse */
+            if (next == last)
+                break;
             continue;
+        }
+
+        /* The reaper frees detached BHs after dropping the global VCB
+         * list lock.  Keep cache pins and mappings on the volume list so
+         * teardown cannot uninitialize the stream before they are released. */
+        if (bh->b_bcb || bh->b_mdl) {
+            InsertTailList(&Vcb->bd.bd_bh_free, &bh->b_link);
+            if (next == last)
+                break;
+            continue;
+        }
+
+        /* Pool BH is the sole copy if cache staging failed. Keep both data
+         * and error discoverable for the explicit flush retry/barrier. */
+        if ((buffer_dirty(bh) || buffer_write_io_error(bh)) &&
+            !IsFlagOn(Vcb->Flags, VCB_BEING_DROPPED)) {
+            InsertTailList(&Vcb->bd.bd_bh_free, &bh->b_link);
+            if (next == last)
+                break;
+            continue;
+        }
+        if (buffer_dirty(bh) || buffer_write_io_error(bh)) {
+            InterlockedCompareExchange(&Vcb->JournalCommitError, -EIO, 0);
+            DEBUG(DL_ERR, ("Ext4Fsd: teardown discarding failed metadata block %I64u\n",
+                           (unsigned long long)bh->b_blocknr));
         }
 
         if ( IsFlagOn(Vcb->Flags, VCB_BEING_DROPPED) ||
@@ -3736,6 +3827,8 @@ Ext2QueryUnusedBH(PEXT2_VCB Vcb, PLIST_ENTRY head)
             InsertHeadList(&Vcb->bd.bd_bh_free, &bh->b_link);
             break;
         }
+        if (next == last)
+            break;
     }
 
     wake = IsListEmpty(&Vcb->bd.bd_bh_free);
@@ -4122,7 +4215,7 @@ Ext2StartReaper(PEXT2_REAPER Reaper, EXT2_REAPER_RELEASE Free)
              );
 
     if (NT_SUCCESS(status)) {
-        ZwClose(handle);
+        /* keep the kernel handle open - Ext2StopReaper joins on it */
 
         /* make sure Reaperthread is started */
         timeout.QuadPart = (LONGLONG)-10*1000*1000*2; /* 2 seconds */
@@ -4136,6 +4229,7 @@ Ext2StartReaper(PEXT2_REAPER Reaper, EXT2_REAPER_RELEASE Free)
         if (status != STATUS_SUCCESS) {
             status = STATUS_INSUFFICIENT_RESOURCES;
         }
+        Reaper->ThreadHandle = handle;
     }
 
     return status;
@@ -4144,17 +4238,19 @@ Ext2StartReaper(PEXT2_REAPER Reaper, EXT2_REAPER_RELEASE Free)
 VOID
 Ext2StopReaper(PEXT2_REAPER Reaper)
 {
-    LARGE_INTEGER timeout;
-
     Reaper->Flags |= EXT2_REAPER_FLAG_STOP;
     KeSetEvent(&Reaper->Wait, 0, FALSE);
 
-    /* make sure Reaperthread is started */
-    timeout.QuadPart = (LONGLONG)-10*1000*1000*2; /* 2 seconds */
-    KeWaitForSingleObject(
-                     &Reaper->Engine,
-                     Executive,
-                     KernelMode,
-                     FALSE,
-                     &timeout);
+    /*
+     * Join the thread. The reaper loop checks EXT2_REAPER_FLAG_STOP right
+     * after every Wait wake, so it exits promptly. The wait MUST be
+     * unbounded: a bounded wait would let the caller free Ext2Global while
+     * the thread is still running (use-after-free), and MmUnloadSystemImage
+     * keeps the driver loaded until every thread terminates anyway.
+     */
+    if (Reaper->ThreadHandle) {
+        ZwWaitForSingleObject(Reaper->ThreadHandle, FALSE, NULL);
+        ZwClose(Reaper->ThreadHandle);
+        Reaper->ThreadHandle = NULL;
+    }
 }

@@ -15,6 +15,12 @@
 
 extern PEXT2_GLOBAL Ext2Global;
 
+static NTSTATUS
+Ext2IndirectDirty(PEXT2_IRP_CONTEXT IrpContext, struct buffer_head *bh)
+{
+    return Ext2WinntError(ext2_journal_dirty_metadata(IrpContext, bh));
+}
+
 /* DEFINITIONS *************************************************************/
 
 #ifdef ALLOC_PRAGMA
@@ -37,6 +43,9 @@ Ext2ExpandLast(
     PULONG      pData = NULL;
     ULONG       i;
     NTSTATUS    Status = STATUS_SUCCESS;
+
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
 
     if (Layer > 0 || IsMcbDirectory(Mcb)) {
 
@@ -80,7 +89,12 @@ Ext2ExpandLast(
             pEntry = (PEXT2_DIR_ENTRY2) pData;
             pEntry->rec_len = (USHORT)(BLOCK_SIZE);
             ASSERT(*Number == 1);
-            Ext2SaveBlock(IrpContext, Vcb, *Block, (PVOID)pData);
+            if (!Ext2SaveBlock(IrpContext, Vcb, *Block, (PVOID)pData)) {
+                Status = STATUS_UNEXPECTED_IO_ERROR;
+                if (IrpContext && IrpContext->Handle)
+                    ((handle_t *)IrpContext->Handle)->h_err = -EIO;
+                goto errorout;
+            }
         }
 
         /* add new Extent into Mcb */
@@ -94,7 +108,12 @@ Ext2ExpandLast(
 
         /* zero the content of all meta blocks */
         for (i = 0; i < *Number; i++) {
-            Ext2SaveBlock(IrpContext, Vcb, *Block + i, (PVOID)pData);
+            if (!Ext2SaveBlock(IrpContext, Vcb, *Block + i, (PVOID)pData)) {
+                Status = STATUS_UNEXPECTED_IO_ERROR;
+                if (IrpContext && IrpContext->Handle)
+                    ((handle_t *)IrpContext->Handle)->h_err = -EIO;
+                goto errorout;
+            }
             /* add block to meta extents */
             if (!Ext2AddMcbMetaExts(Vcb, Mcb, *Block + i, 1)) {
                 DbgBreak();
@@ -123,7 +142,8 @@ errorout:
             DEC_MEM_COUNT(PS_BLOCK_DATA, pData, BLOCK_SIZE);
         }
         if (*Block) {
-            Ext2FreeBlock(IrpContext, Vcb, *Block, *Number);
+            /* Rollback of a fresh allocation: never journaled, no revoke. */
+            Ext2FreeBlockEx(IrpContext, Vcb, *Block, *Number, FALSE);
             Mcb->Inode.i_blocks -= (*Number << (BLOCK_BITS - 9));
             *Block = 0;
         }
@@ -149,12 +169,13 @@ Ext2GetBlock(
 )
 {
     NTSTATUS    Status = STATUS_SUCCESS;
-    PBCB        Bcb = NULL;
+    struct buffer_head *bh = NULL;
     PULONG      pData = NULL;
     ULONG       Slot = 0, i = 0;
     ULONG       Unit = 1;
 
-    LARGE_INTEGER Offset;
+    if (bAlloc && EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
 
     if (Layer == 0) {
 
@@ -212,20 +233,12 @@ Ext2GetBlock(
             Ext2AddMcbMetaExts(Vcb, Mcb, BlockArray[0], 1);
         }
 
-        /* map memory in cache for the index block */
-        Offset.QuadPart = ((LONGLONG)BlockArray[0]) << BLOCK_BITS;
-        if ( !CcPinRead( Vcb->Volume,
-                         (PLARGE_INTEGER) (&Offset),
-                         BLOCK_SIZE,
-                         PIN_WAIT,
-                         &Bcb,
-                         &pData )) {
-
-            DEBUG(DL_ERR, ( "Ext2GetBlock: Failed to PinLock block: %xh ...\n",
-                            BlockArray[0] ));
-            Status = STATUS_CANT_WAIT;
+        bh = sb_getblk(&Vcb->sb, BlockArray[0]);
+        if (!bh || bh_submit_read(bh)) {
+            Status = STATUS_UNEXPECTED_IO_ERROR;
             goto errorout;
         }
+        pData = (PULONG)bh->b_data;
 
         if (Layer > 1) {
             Unit = Vcb->max_blocks_per_layer[Layer - 1];
@@ -262,22 +275,15 @@ Ext2GetBlock(
                 /* refresh hint block */
                 *Hint = pData[Slot];
 
-                /* set dirty bit to notify system to flush */
-                CcSetDirtyPinnedData(Bcb, NULL );
-                SetFlag(Vcb->Volume->Flags, FO_FILE_MODIFIED);
-                if (!Ext2AddVcbExtent(Vcb, Offset.QuadPart,
-                                      (LONGLONG)BLOCK_SIZE)) {
-                    DbgBreak();
-                    Ext2Sleep(100);
-                    if (!Ext2AddVcbExtent(Vcb, Offset.QuadPart,
-                                          (LONGLONG)BLOCK_SIZE)) {
-                        Status = STATUS_INSUFFICIENT_RESOURCES;
-                        goto errorout;
-                    }
-                }
+                Status = Ext2IndirectDirty(IrpContext, bh);
+                if (!NT_SUCCESS(Status))
+                    goto errorout;
 
                 /* save inode information here */
-                Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+                if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode)) {
+                    Status = STATUS_UNEXPECTED_IO_ERROR;
+                    goto errorout;
+                }
 
             } else {
 
@@ -317,6 +323,11 @@ Ext2GetBlock(
                      Number
                  );
 
+        if (bAlloc) {
+            NTSTATUS DirtyStatus = Ext2IndirectDirty(IrpContext, bh);
+            if (!NT_SUCCESS(DirtyStatus))
+                Status = DirtyStatus;
+        }
         if (!NT_SUCCESS(Status)) {
             goto errorout;
         }
@@ -325,9 +336,7 @@ Ext2GetBlock(
 errorout:
 
     /* free the memory of pData */
-    if (Bcb) {
-        CcUnpinData(Bcb);
-    }
+    brelse(bh);
 
     if (!NT_SUCCESS(Status)) {
         *Block = 0;
@@ -355,9 +364,7 @@ Ext2ExpandBlock(
     ULONG       j;
     ULONG       Slot;
     ULONG       Block = 0;
-    LARGE_INTEGER Offset;
-
-    PBCB        Bcb = NULL;
+    struct buffer_head *bh = NULL;
     PULONG      pData = NULL;
     ULONG       Skip = 0;
 
@@ -365,6 +372,9 @@ Ext2ExpandBlock(
     ULONG       Wanted;
 
     NTSTATUS    Status = STATUS_SUCCESS;
+
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
 
     if (Layer == 1) {
 
@@ -503,7 +513,7 @@ Ext2ExpandBlock(
                              Mcb,
                              Base,
                              Layer,
-                             &pData,
+                              NULL,
                              Hint,
                              &BlockArray[i],
                              &Number
@@ -513,23 +523,6 @@ Ext2ExpandBlock(
                 }
 
             } else {
-
-                Offset.QuadPart = (((LONGLONG)BlockArray[i]) << BLOCK_BITS);
-                if (!CcPinRead(
-                            Vcb->Volume,
-                            &Offset,
-                            BLOCK_SIZE,
-                            PIN_WAIT,
-                            &Bcb,
-                            &pData )) {
-
-                    DEBUG(DL_ERR, ( "Ext2ExpandInode: failed to PinLock offset :%I64xh...\n",
-                                    Offset.QuadPart));
-                    Status = STATUS_CANT_WAIT;
-                    DbgBreak();
-                    goto errorout;
-                }
-
                 /* add block to meta extents */
                 if (!Ext2AddMcbMetaExts(Vcb, Mcb,  BlockArray[i], 1)) {
                     DbgBreak();
@@ -537,6 +530,13 @@ Ext2ExpandBlock(
                     Ext2AddMcbMetaExts(Vcb, Mcb,  BlockArray[i], 1);
                 }
             }
+
+            bh = sb_getblk(&Vcb->sb, BlockArray[i]);
+            if (!bh || bh_submit_read(bh)) {
+                Status = STATUS_UNEXPECTED_IO_ERROR;
+                goto errorout;
+            }
+            pData = (PULONG)bh->b_data;
 
             Skip = Vcb->max_blocks_per_layer[Layer] * i;
 
@@ -568,32 +568,14 @@ Ext2ExpandBlock(
                          Extra
                      );
 
-            if (Bcb) {
-                CcSetDirtyPinnedData(Bcb, NULL);
-                if (!Ext2AddBlockExtent(Vcb, NULL,
-                                        BlockArray[i],
-                                        BlockArray[i], 1)) {
-                    DbgBreak();
-                    Ext2Sleep(500);
-                    if (!Ext2AddBlockExtent(Vcb, NULL,
-                                            BlockArray[i],
-                                            BlockArray[i], 1)) {
-                    }
-                }
-            } else {
-                Ext2SaveBlock(IrpContext, Vcb, BlockArray[i], (PVOID)pData);
+            {
+                NTSTATUS DirtyStatus = Ext2IndirectDirty(IrpContext, bh);
+                if (!NT_SUCCESS(DirtyStatus))
+                    Status = DirtyStatus;
             }
-
-            if (pData) {
-                if (Bcb) {
-                    CcUnpinData(Bcb);
-                    Bcb = NULL;
-                } else {
-                    Ext2FreePool(pData, EXT2_DATA_MAGIC);
-                    DEC_MEM_COUNT(PS_BLOCK_DATA, pData, BLOCK_SIZE);
-                }
-                pData = NULL;
-            }
+            brelse(bh);
+            bh = NULL;
+            pData = NULL;
 
             if (!NT_SUCCESS(Status)) {
                 DbgBreak();
@@ -604,6 +586,7 @@ Ext2ExpandBlock(
 
 errorout:
 
+    brelse(bh);
     return Status;
 }
 
@@ -620,8 +603,8 @@ Ext2IsBlockEmpty(PULONG BlockArray, ULONG SizeArray)
 }
 
 
-NTSTATUS
-Ext2TruncateBlock(
+static NTSTATUS
+Ext2TruncateBlockInternal(
     IN PEXT2_IRP_CONTEXT IrpContext,
     IN PEXT2_VCB         Vcb,
     IN PEXT2_MCB         Mcb,
@@ -630,7 +613,8 @@ Ext2TruncateBlock(
     IN ULONG             Layer,
     IN ULONG             SizeArray,
     IN PULONG            BlockArray,
-    IN PULONG            Extra
+    IN PULONG            Extra,
+    IN struct buffer_head *Parent
 )
 {
     NTSTATUS    Status = STATUS_SUCCESS;
@@ -638,11 +622,18 @@ Ext2TruncateBlock(
     ULONG       Slot = 0;
     ULONG       Skip = 0;
 
-    LONGLONG    Offset;
-    PBCB        Bcb = NULL;
+    struct buffer_head *bh = NULL;
     PULONG      pData = NULL;
 
     ASSERT(Mcb != NULL);
+    UNREFERENCED_PARAMETER(Parent);
+
+    /* Nonjournal truncation needs a proven detach-before-free I/O ordering. */
+    if (!EXT4_SB(&Vcb->sb)->s_journal)
+        return STATUS_NOT_SUPPORTED;
+
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
 
     for (i = 0; i < SizeArray; i++) {
 
@@ -650,34 +641,34 @@ Ext2TruncateBlock(
 
             ULONG   Number = 1;
 
-            while (Extra &&  SizeArray > i + 1 && Number < *Extra) {
-
-                if (BlockArray[SizeArray - i - 1] ==
-                    BlockArray[SizeArray - i - 2] + 1) {
-
-                    BlockArray[SizeArray - i - 1] = 0;
-                    Number++;
-                    SizeArray--;
-
-                } else {
-                    break;
-                }
-            }
+            while (Extra && SizeArray > i + Number && Number < *Extra &&
+                   BlockArray[SizeArray - i - Number] != 0 &&
+                   BlockArray[SizeArray - i - Number] ==
+                   BlockArray[SizeArray - i - Number - 1] + 1)
+                Number++;
 
             if (BlockArray[SizeArray - i - 1]) {
+                ULONG FirstBlock = BlockArray[SizeArray - i - Number];
 
-                Status = Ext2FreeBlock(IrpContext, Vcb, BlockArray[SizeArray - i - 1], Number);
-                if (NT_SUCCESS(Status)) {
-                    ASSERT(Mcb->Inode.i_blocks >= (Number << (BLOCK_BITS - 9)));
-                    if (Mcb->Inode.i_blocks < (Number << (BLOCK_BITS - 9))) {
-                        Mcb->Inode.i_blocks = 0;
-                        DbgBreak();
-                    } else {
-                        Mcb->Inode.i_blocks -= (Number << (BLOCK_BITS - 9));
-                    }
-                    BlockArray[SizeArray - i - 1] = 0;
+                if (((ULONGLONG)Number << (BLOCK_BITS - 9)) > Mcb->Inode.i_blocks) {
+                    Status = STATUS_FILE_CORRUPT_ERROR;
+                    goto errorout;
                 }
+                /* Extra == NULL frees an indirect block. Leaf blocks of
+                 * directories and symlinks can also be journaled metadata. */
+                Status = Ext2FreeBlockEx(IrpContext, Vcb, FirstBlock, Number,
+                    Extra == NULL || !S_ISREG(Mcb->Inode.i_mode) ||
+                    (Mcb->Inode.i_flags & EXT4_JOURNAL_DATA_FL) != 0 ||
+                    (EXT4_SB(&Vcb->sb)->s_mount_opt & EXT4_MOUNT_DATA_FLAGS) ==
+                        EXT4_MOUNT_JOURNAL_DATA);
+                if (!NT_SUCCESS(Status))
+                    goto errorout;
+                Mcb->Inode.i_blocks -= ((ULONGLONG)Number << (BLOCK_BITS - 9));
+                RtlZeroMemory(&BlockArray[SizeArray - i - Number],
+                              Number * sizeof(ULONG));
             }
+
+            SizeArray -= Number - 1;
 
             if (Extra) {
 
@@ -686,7 +677,8 @@ Ext2TruncateBlock(
                 *Extra = *Extra - Number;
 
                 /* remove block mapping frm Mcb Extents */
-                if (!Ext2RemoveBlockExtent(Vcb, Mcb, Base + SizeArray - 1 - i, Number)) {
+                if (IsZoneInited(Mcb) &&
+                    !Ext2RemoveBlockExtent(Vcb, Mcb, Base + SizeArray - 1 - i, Number)) {
                     DbgBreak();
                     ClearFlag(Mcb->Flags, MCB_ZONE_INITED);
                     Ext2ClearAllExtents(&Mcb->Extents);
@@ -698,8 +690,8 @@ Ext2TruncateBlock(
             ASSERT(Layer <= 3);
 
             if (BlockArray[SizeArray - i - 1] >= TOTAL_BLOCKS) {
-                DbgBreak();
-                BlockArray[SizeArray - i - 1] = 0;
+                Status = STATUS_FILE_CORRUPT_ERROR;
+                goto errorout;
             }
 
             if (i == 0) {
@@ -718,24 +710,14 @@ Ext2TruncateBlock(
 
             if (BlockArray[SizeArray - i - 1]) {
 
-                Offset = (LONGLONG) (BlockArray[SizeArray - i - 1]);
-                Offset = Offset << BLOCK_BITS;
-
-                if (!CcPinRead( Vcb->Volume,
-                                (PLARGE_INTEGER) (&Offset),
-                                BLOCK_SIZE,
-                                PIN_WAIT,
-                                &Bcb,
-                                &pData )) {
-
-                    DEBUG(DL_ERR, ( "Ext2TruncateBlock: PinLock failed on block %xh ...\n",
-                                    BlockArray[SizeArray - i - 1]));
-                    Status = STATUS_CANT_WAIT;
-                    DbgBreak();
+                bh = sb_getblk(&Vcb->sb, BlockArray[SizeArray - i - 1]);
+                if (!bh || bh_submit_read(bh)) {
+                    Status = STATUS_UNEXPECTED_IO_ERROR;
                     goto errorout;
                 }
+                pData = (PULONG)bh->b_data;
 
-                Status = Ext2TruncateBlock(
+                Status = Ext2TruncateBlockInternal(
                              IrpContext,
                              Vcb,
                              Mcb,
@@ -744,19 +726,22 @@ Ext2TruncateBlock(
                              Layer - 1,
                              Slot + 1,
                              &pData[0],
-                             Extra
+                             Extra,
+                             bh
                          );
 
-                if (!NT_SUCCESS(Status)) {
-                    break;
+                if (EXT4_SB(&Vcb->sb)->s_journal) {
+                    NTSTATUS DirtyStatus = Ext2IndirectDirty(IrpContext, bh);
+                    if (!NT_SUCCESS(DirtyStatus))
+                        Status = DirtyStatus;
                 }
-
-                CcSetDirtyPinnedData(Bcb, NULL);
-                Ext2AddVcbExtent(Vcb, Offset, (LONGLONG)BLOCK_SIZE);
+                if (!NT_SUCCESS(Status))
+                    goto errorout;
 
                 if (*Extra || Ext2IsBlockEmpty(pData, BLOCK_SIZE/4)) {
+                    ULONG MetaBlock = BlockArray[SizeArray - i - 1];
 
-                    Ext2TruncateBlock(
+                    Status = Ext2TruncateBlockInternal(
                                  IrpContext,
                                  Vcb,
                                  Mcb,
@@ -765,19 +750,23 @@ Ext2TruncateBlock(
                                  0,              /* layer */
                                  1,
                                  &BlockArray[SizeArray - i - 1],
-                                 NULL
-                             );
+                                 NULL,
+                                 Parent
+                              );
+                    if (!NT_SUCCESS(Status))
+                        goto errorout;
 
-                    if (!Ext2RemoveMcbMetaExts(Vcb, Mcb, BlockArray[SizeArray - i - 1], 1)) {
-                        DbgBreak();
-                        Ext2Sleep(500);
-                        Ext2RemoveMcbMetaExts(Vcb, Mcb, BlockArray[SizeArray - i - 1], 1);
+                    if (IsZoneInited(Mcb) &&
+                        !Ext2RemoveMcbMetaExts(Vcb, Mcb, MetaBlock, 1)) {
+                        ClearFlag(Mcb->Flags, MCB_ZONE_INITED);
+                        Ext2ClearAllExtents(&Mcb->Extents);
+                        Ext2ClearAllExtents(&Mcb->MetaExts);
                     }
                 }
 
                 if (pData) {
-                    CcUnpinData(Bcb);
-                    Bcb = NULL;
+                    brelse(bh);
+                    bh = NULL;
                     pData = NULL;
                 }
 
@@ -797,7 +786,8 @@ Ext2TruncateBlock(
                     }
                 }
 
-                if (!Ext2RemoveBlockExtent(Vcb, Mcb, Base + Skip, (Start + 1))) {
+                if (IsZoneInited(Mcb) &&
+                    !Ext2RemoveBlockExtent(Vcb, Mcb, Base + Skip, (Start + 1))) {
                     DbgBreak();
                     ClearFlag(Mcb->Flags, MCB_ZONE_INITED);
                     Ext2ClearAllExtents(&Mcb->Extents);
@@ -812,11 +802,30 @@ Ext2TruncateBlock(
 
 errorout:
 
-    if (pData) {
-        CcUnpinData(Bcb);
-    }
+    /* A prior recursive free may already be staged in this handle. */
+    if (!NT_SUCCESS(Status) && IrpContext && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
+    brelse(bh);
 
     return Status;
+}
+
+NTSTATUS
+Ext2TruncateBlock(
+    IN PEXT2_IRP_CONTEXT IrpContext,
+    IN PEXT2_VCB Vcb,
+    IN PEXT2_MCB Mcb,
+    IN ULONG Base,
+    IN ULONG Start,
+    IN ULONG Layer,
+    IN ULONG SizeArray,
+    IN PULONG BlockArray,
+    IN PULONG Extra
+)
+{
+    return Ext2TruncateBlockInternal(IrpContext, Vcb, Mcb, Base, Start,
+                                     Layer, SizeArray, BlockArray, Extra, NULL);
 }
 
 NTSTATUS
@@ -870,7 +879,7 @@ Ext2MapIndirect(
                                  Mcb,
                                  Base,
                                  Layer,
-                                 NULL,
+                             NULL,
                                  &dwHint,
                                  &dwBlk,
                                  Number
@@ -946,6 +955,9 @@ Ext2ExpandIndirect(
     ULONG    Slot = 0;
     ULONG    Base = 0;
 
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
+
     Extra = End - Start;
 
 	/* exceeds the biggest file size (indirect) */
@@ -1006,7 +1018,8 @@ Ext2ExpandIndirect(
     Size->QuadPart = ((LONGLONG)(End - Extra)) << BLOCK_BITS;
 
     /* save inode whatever it succeeds to expand or not */
-    Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+    if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode) && NT_SUCCESS(Status))
+        Status = STATUS_UNEXPECTED_IO_ERROR;
 
     return Status;
 }
@@ -1023,6 +1036,25 @@ Ext2TruncateIndirectFast(
     LONGLONG            Length;
     NTSTATUS            Status = STATUS_SUCCESS;
     int                 i;
+
+    if (!EXT4_SB(&Vcb->sb)->s_journal)
+        return STATUS_NOT_SUPPORTED;
+
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* The zone covers only i_size, not the complete on-disk pointer tree.
+     * Clearing that tree after freeing the zone can leak blocks past EOF. */
+    for (i = 0; i < sizeof(Mcb->Inode.i_block) / sizeof(Mcb->Inode.i_block[0]); i++) {
+        if (Mcb->Inode.i_block[i] != 0)
+            return STATUS_NOT_SUPPORTED;
+    }
+    if (Mcb->Inode.i_blocks != 0)
+        return STATUS_NOT_SUPPORTED;
+    if (IsZoneInited(Mcb) &&
+        (FsRtlNumberOfRunsInLargeMcb(&Mcb->Extents) != 0 ||
+         FsRtlNumberOfRunsInLargeMcb(&Mcb->MetaExts) != 0))
+        return STATUS_NOT_SUPPORTED;
 
     /* try to load all indirect blocks if mcb zone is not initialized */
     if (!IsZoneInited(Mcb)) {
@@ -1043,7 +1075,13 @@ Ext2TruncateIndirectFast(
             if (-1 == Lba || Vba == 0 || Length <= 0)
                 continue;
             /* now do data block free */
-            Ext2FreeBlock(IrpContext, Vcb, (ULONG)(Lba - 1), (ULONG)Length);
+            Status = Ext2FreeBlockEx(IrpContext, Vcb, (ULONG)(Lba - 1), (ULONG)Length,
+                !S_ISREG(Mcb->Inode.i_mode) ||
+                (Mcb->Inode.i_flags & EXT4_JOURNAL_DATA_FL) != 0 ||
+                (EXT4_SB(&Vcb->sb)->s_mount_opt & EXT4_MOUNT_DATA_FLAGS) ==
+                    EXT4_MOUNT_JOURNAL_DATA);
+            if (!NT_SUCCESS(Status))
+                goto errorout;
         }
     }
 
@@ -1054,7 +1092,9 @@ Ext2TruncateIndirectFast(
             if (-1 == Lba || Vba == 0 || Length <= 0)
                 continue;
             /* now do meta block free */
-            Ext2FreeBlock(IrpContext, Vcb, (ULONG)(Lba - 1), (ULONG)Length);
+            Status = Ext2FreeBlockEx(IrpContext, Vcb, (ULONG)(Lba - 1), (ULONG)Length, TRUE);
+            if (!NT_SUCCESS(Status))
+                goto errorout;
         }
     }
 
@@ -1095,15 +1135,20 @@ Ext2TruncateIndirect(
     ULONG    SizeArray = 0;
     PULONG   BlockArray = NULL;
 
+    if (!EXT4_SB(&Vcb->sb)->s_journal)
+        return STATUS_NOT_SUPPORTED;
+
+    if (EXT4_SB(&Vcb->sb)->s_journal && (!IrpContext || !IrpContext->Handle))
+        return STATUS_INVALID_DEVICE_STATE;
+
     /* translate file size to block */
     End = Base = Vcb->max_data_blocks;
     Wanted = (ULONG)((Size->QuadPart + BLOCK_SIZE - 1) >> BLOCK_BITS);
 
     /* do fast deletion here */
-    if (Wanted == 0) {
+    if (Wanted == 0 && EXT4_SB(&Vcb->sb)->s_journal) {
         Status = Ext2TruncateIndirectFast(IrpContext, Vcb, Mcb);
-        if (NT_SUCCESS(Status))
-            goto errorout;
+        goto errorout;
     }
 
     /* calculate blocks to be freed */
@@ -1147,13 +1192,17 @@ Ext2TruncateIndirect(
 errorout:
 
     if (!NT_SUCCESS(Status)) {
-        Size->QuadPart += ((ULONGLONG)Extra << BLOCK_BITS);
+        if (!EXT4_SB(&Vcb->sb)->s_journal)
+            Size->QuadPart = Mcb->Inode.i_size;
+        else
+            Size->QuadPart += ((ULONGLONG)Extra << BLOCK_BITS);
     }
 
     /* save inode */
     if (Mcb->Inode.i_size > (loff_t)(Size->QuadPart))
         Mcb->Inode.i_size = (loff_t)(Size->QuadPart);
-    Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+    if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode) && NT_SUCCESS(Status))
+        Status = STATUS_UNEXPECTED_IO_ERROR;
 
     return Status;
 }

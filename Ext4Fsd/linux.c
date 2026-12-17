@@ -363,6 +363,8 @@ free_buffer_head(struct buffer_head * bh)
         if (bh->b_bcb) {
             CcUnpinDataForThread(bh->b_bcb, (ERESOURCE_THREAD)bh | 0x3);
         }
+        if (bh->b_owned_data)
+            kfree(bh->b_data);
 
         DEBUG(DL_BH, ("bh=%p freed.\n", bh));
         DEC_MEM_COUNT(PS_BUFF_HEAD, bh, sizeof(struct buffer_head));
@@ -814,14 +816,159 @@ get_block_bh(
     int                     zero
 ) 
 {
-    return get_block_bh_pin(bdev, block, size, zero);
+    PEXT2_VCB Vcb = bdev->bd_priv;
+    struct buffer_head *bh, *existing;
+    LARGE_INTEGER offset;
+    PVOID bcb = NULL, data = NULL;
+    BOOLEAN ok = FALSE;
+
+    if (block >= TOTAL_BLOCKS || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return NULL;
+
+    ExAcquireResourceExclusiveLite(&bdev->bd_bh_lock, TRUE);
+    bh = buffer_head_search(bdev, block);
+    if (bh) {
+        get_bh(bh);
+        RemoveEntryList(&bh->b_link);
+        InitializeListHead(&bh->b_link);
+    }
+    ExReleaseResourceLite(&bdev->bd_bh_lock);
+    if (bh)
+        return bh;
+
+    bh = new_buffer_head();
+    if (!bh)
+        return NULL;
+    bh->b_bdev = bdev;
+    bh->b_blocknr = block;
+    bh->b_size = size;
+    bh->b_data = kmalloc(size, GFP_NOFS);
+    bh->b_owned_data = TRUE;
+    if (!bh->b_data) {
+        free_buffer_head(bh);
+        return NULL;
+    }
+
+    /* Never expose a Cc mapping to metadata mutators. Even a clean pinned
+     * page can be written by the lazy writer after an unrelated page dirty. */
+    offset.QuadPart = ((LONGLONG)block) << BLOCK_BITS;
+    __try {
+        if (zero) {
+            RtlZeroMemory(bh->b_data, size);
+            ok = TRUE;
+        } else if (CcPinRead(Vcb->Volume, &offset, size, PIN_WAIT, &bcb, &data)) {
+            RtlCopyMemory(bh->b_data, data, size);
+            ok = TRUE;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = FALSE;
+    }
+    if (bcb)
+        CcUnpinData(bcb);
+    if (!ok) {
+        free_buffer_head(bh);
+        return NULL;
+    }
+    set_buffer_uptodate(bh);
+
+    ExAcquireResourceExclusiveLite(&bdev->bd_bh_lock, TRUE);
+    existing = buffer_head_search(bdev, block);
+    if (existing) {
+        get_bh(existing);
+        RemoveEntryList(&existing->b_link);
+        InitializeListHead(&existing->b_link);
+    } else {
+        get_bh(bh);
+        buffer_head_insert(bdev, bh);
+    }
+    ExReleaseResourceLite(&bdev->bd_bh_lock);
+    if (existing) {
+        free_buffer_head(bh);
+        bh = existing;
+    }
+    return bh;
 }
 
 int submit_bh(int rw, struct buffer_head *bh)
 {
-    return submit_bh_pin(rw, bh);
+    PEXT2_VCB Vcb = bh->b_bdev->bd_priv;
+    LARGE_INTEGER offset;
+    PVOID bcb = NULL, data = NULL;
+    int err = 0;
+
+    /* A failed ownership check must not release somebody else's lock. */
+    if (!buffer_lock_owned(bh)) {
+        if (rw == WRITE || rw == SWRITE) {
+            set_buffer_dirty(bh);
+            set_buffer_write_io_error(bh);
+        }
+        put_bh(bh);
+        return -EIO;
+    }
+    if (!bh->b_owned_data)
+        return submit_bh_pin(rw, bh);
+
+    if (rw == WRITE) {
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+            bh->b_journal_managed || atomic_read(&bh->b_journal_refs) != 0) {
+            err = -EIO;
+        } else if (IsVcbReadOnly(Vcb)) {
+            err = -EROFS;
+        } else {
+            offset.QuadPart = ((LONGLONG)bh->b_blocknr) << BLOCK_BITS;
+            __try {
+                if (CcPreparePinWrite(Vcb->Volume, &offset, bh->b_size,
+                                      FALSE, PIN_WAIT, &bcb, &data)) {
+                    RtlCopyMemory(data, bh->b_data, bh->b_size);
+                    CcSetDirtyPinnedData(bcb, NULL);
+                    SetFlag(Vcb->Volume->Flags, FO_FILE_MODIFIED);
+                    Ext2AddBlockExtent(Vcb, NULL, (ULONG)bh->b_blocknr,
+                                      (ULONG)bh->b_blocknr,
+                                      (ULONG)(bh->b_size >> BLOCK_BITS));
+                } else {
+                    err = -EIO;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                err = Ext2LinuxError(GetExceptionCode());
+            }
+            if (bcb)
+                CcUnpinData(bcb);
+        }
+        if (err) {
+            set_buffer_write_io_error(bh);
+            set_buffer_dirty(bh);
+        }
+    }
+    unlock_buffer(bh);
+    put_bh(bh);
+    return err;
 }
 #endif
+
+struct buffer_head *clone_metadata_bh(struct buffer_head *bh)
+{
+    struct buffer_head *copy = new_buffer_head();
+    if (!copy)
+        return NULL;
+    copy->b_data = kmalloc(bh->b_size, GFP_NOFS);
+    copy->b_owned_data = TRUE;
+    if (!copy->b_data) {
+        free_buffer_head(copy);
+        return NULL;
+    }
+    copy->b_bdev = bh->b_bdev;
+    copy->b_blocknr = bh->b_blocknr;
+    copy->b_size = bh->b_size;
+    copy->b_detached = TRUE;
+    copy->b_journal_home = bh;
+    RtlCopyMemory(copy->b_data, bh->b_data, bh->b_size);
+    set_buffer_uptodate(copy);
+    get_bh(copy);
+    get_bh(bh);
+    atomic_inc(&bh->b_journal_refs);
+    bh->b_journal_managed = TRUE;
+    return copy;
+}
 
 struct buffer_head *
 __getblk(
@@ -840,8 +987,22 @@ void __brelse(struct buffer_head *bh)
 
     ASSERT(Vcb->Identifier.Type == EXT2VCB);
 
+    if (bh->b_detached) {
+        if (atomic_dec_and_test(&bh->b_count)) {
+            struct buffer_head *home = bh->b_journal_home;
+            free_buffer_head(bh);
+            if (home) {
+                atomic_dec(&home->b_journal_refs);
+                put_bh(home);
+            }
+        }
+        return;
+    }
+
     /* write data in case it's dirty */
-    while (buffer_dirty(bh)) {
+    if (buffer_dirty(bh) && !bh->b_journal_managed &&
+        !atomic_read(&bh->b_journal_refs) &&
+        !buffer_write_io_error(bh)) {
         ll_rw_block(WRITE, 1, &bh);
     }
 
@@ -876,10 +1037,35 @@ void __bforget(struct buffer_head *bh)
 
 void __lock_buffer(struct buffer_head *bh)
 {
+    /* Legacy void callers cannot handle contention. Do not spin or claim
+     * the other thread's lock; such callers still need conversion. */
+    if (buffer_lock_owned(bh))
+        bh->b_lock_failed_reentry++;
+}
+
+int try_lock_buffer(struct buffer_head *bh)
+{
+    if (test_set_buffer_locked(bh))
+        return 0;
+    InterlockedExchangePointer(&bh->b_lock_owner, PsGetCurrentThread());
+    return 1;
+}
+
+int buffer_lock_owned(struct buffer_head *bh)
+{
+    return InterlockedCompareExchangePointer(&bh->b_lock_owner, NULL, NULL) ==
+           PsGetCurrentThread();
 }
 
 void unlock_buffer(struct buffer_head *bh)
 {
+    if (!buffer_lock_owned(bh))
+        return;
+    if (bh->b_lock_failed_reentry) {
+        bh->b_lock_failed_reentry--;
+        return;
+    }
+    InterlockedExchangePointer(&bh->b_lock_owner, NULL);
     clear_buffer_locked(bh);
 }
 
@@ -907,6 +1093,12 @@ void __wait_on_buffer(struct buffer_head *bh)
 
     ASSERT(Vcb->Identifier.Type == EXT2VCB);
 
+    /* CcFlushCache must not run at elevated IRQL or while another thread
+     * is still staging this buffer. Callers propagate Write_EIO. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || buffer_locked(bh)) {
+        set_buffer_write_io_error(bh);
+        return;
+    }
     offset.QuadPart = ((LONGLONG)bh->b_blocknr) << BLOCK_BITS;
     CcFlushCache(&Vcb->SectionObject, &offset, bh->b_size, &iosb);
     if (!NT_SUCCESS(iosb.Status)) {
@@ -924,9 +1116,11 @@ void ll_rw_block(int rw, int nr, struct buffer_head * bhs[])
 
         struct buffer_head *bh = bhs[i];
 
-        if (rw == SWRITE)
-            lock_buffer(bh);
-        else if (test_set_buffer_locked(bh))
+        if ((rw == WRITE || rw == SWRITE) &&
+            (bh->b_journal_managed || atomic_read(&bh->b_journal_refs)))
+            continue;
+
+        if (!try_lock_buffer(bh))
             continue;
 
         if (rw == WRITE || rw == SWRITE) {
@@ -948,8 +1142,10 @@ void ll_rw_block(int rw, int nr, struct buffer_head * bhs[])
 
 int bh_submit_read(struct buffer_head *bh)
 {
-	ll_rw_block(READ, 1, &bh);
-    return 0;
+    ll_rw_block(READ, 1, &bh);
+    /* __lock_buffer does not wait in this port, and submit_bh(READ) does
+     * not populate a stale buffer. Never report such a read as successful. */
+    return !buffer_locked(bh) && buffer_uptodate(bh) ? 0 : -EIO;
 }
 
 int sync_dirty_buffer(struct buffer_head *bh)
@@ -962,15 +1158,22 @@ int sync_dirty_buffer(struct buffer_head *bh)
      * ASSERT(<= 1) predates deferred handles and bugchecks Debug builds
      * under normal concurrency. */
     ASSERT(atomic_read(&bh->b_count) >= 1);
-    lock_buffer(bh);
+    if (bh->b_journal_managed || atomic_read(&bh->b_journal_refs))
+        return -EIO;
+    /* __lock_buffer does not currently wait.  Fail rather than enter a
+     * concurrent submit and clear another submitter's lock. */
+    if (!try_lock_buffer(bh))
+        return -EIO;
     if (test_clear_buffer_dirty(bh)) {
+        clear_buffer_write_io_error(bh);
         get_bh(bh);
         ret = submit_bh(WRITE, bh);
         wait_on_buffer(bh);
         if (!ret && buffer_write_io_error(bh)) {
-            clear_buffer_write_io_error(bh);
             ret = -EIO;
         }
+        if (ret)
+            set_buffer_dirty(bh);
     } else {
         unlock_buffer(bh);
     }
@@ -982,11 +1185,111 @@ void mark_buffer_dirty(struct buffer_head *bh)
     set_buffer_dirty(bh);
 }
 
+int ext2_flush_dirty_buffers(struct block_device *bdev)
+{
+    sector_t cursor = 0, last;
+    BOOLEAN started = FALSE, done = FALSE;
+    int err = 0;
+    struct rb_node *tail;
+
+    if (!bdev || !bdev->bd_priv || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return -EINVAL;
+    InterlockedIncrement(&bdev->bd_staging);
+    ExAcquireResourceExclusiveLite(&bdev->bd_bh_lock, TRUE);
+    tail = rb_last(&bdev->bd_bh_root);
+    if (!tail) {
+        ExReleaseResourceLite(&bdev->bd_bh_lock);
+        InterlockedDecrement(&bdev->bd_staging);
+        return 0;
+    }
+    last = container_of(tail, struct buffer_head, b_rb_node)->b_blocknr;
+    ExReleaseResourceLite(&bdev->bd_bh_lock);
+    /* Snapshot references under the tree lock; no Cc call or put_bh under it.
+     * Bound the walk to the initial last block so new buffers cannot extend
+     * it indefinitely. Journal-managed images belong to snapshot commits. */
+    while (!done) {
+        struct buffer_head *batch[32];
+        struct rb_node *node;
+        int n = 0, i;
+
+        ExAcquireResourceExclusiveLite(&bdev->bd_bh_lock, TRUE);
+        for (node = rb_first(&bdev->bd_bh_root); node; node = rb_next(node)) {
+            struct buffer_head *bh = container_of(node, struct buffer_head, b_rb_node);
+            if (bh->b_blocknr > last)
+                break;
+            if (started && bh->b_blocknr <= cursor)
+                continue;
+            cursor = bh->b_blocknr;
+            started = TRUE;
+            if (bh->b_journal_managed || atomic_read(&bh->b_journal_refs)) {
+                /* Skipping a journal-owned image is not evidence that its
+                 * pending writes or prior errors have reached the cache. */
+                if (!err && (buffer_dirty(bh) || buffer_write_io_error(bh) ||
+                             atomic_read(&bh->b_journal_refs)))
+                    err = -EIO;
+                continue;
+            }
+            get_bh(bh);
+            RemoveEntryList(&bh->b_link);
+            InitializeListHead(&bh->b_link);
+            batch[n++] = bh;
+            if (n == 32)
+                break;
+        }
+        done = node == NULL ||
+               container_of(node, struct buffer_head, b_rb_node)->b_blocknr > last;
+        ExReleaseResourceLite(&bdev->bd_bh_lock);
+
+        for (i = 0; i < n; i++) {
+            int flusherr = 0;
+            /* A submitter clears BH_Dirty before staging into Cc.  Do not
+             * interpret that interval as a clean, fully staged buffer. */
+            if (!try_lock_buffer(batch[i])) {
+                flusherr = -EIO;
+            } else if (test_clear_buffer_dirty(batch[i])) {
+                clear_buffer_write_io_error(batch[i]);
+                get_bh(batch[i]);
+                flusherr = submit_bh(WRITE, batch[i]);
+            } else {
+                unlock_buffer(batch[i]);
+            }
+            if (!flusherr && buffer_write_io_error(batch[i]))
+                flusherr = -EIO;
+            if (!err && flusherr)
+                err = flusherr;
+            put_bh(batch[i]);
+        }
+    }
+    InterlockedDecrement(&bdev->bd_staging);
+    return err;
+}
+
+int ext2_flush_device(struct block_device *bdev)
+{
+    if (!bdev || !bdev->bd_priv || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return -EINVAL;
+    return Ext2LinuxError(Ext2DiskFlushBuffers((PEXT2_VCB)bdev->bd_priv));
+}
+
 int sync_blockdev(struct block_device *bdev)
 {
-    PEXT2_VCB Vcb = (PEXT2_VCB) bdev->bd_priv;
-    Ext2FlushVolume(NULL, Vcb, FALSE);
-    return 0;
+    PEXT2_VCB Vcb;
+    IO_STATUS_BLOCK iosb = {0};
+    int err;
+
+    if (!bdev || !bdev->bd_priv || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return -EINVAL;
+    Vcb = bdev->bd_priv;
+    err = ext2_flush_dirty_buffers(bdev);
+    CcFlushCache(&Vcb->SectionObject, NULL, 0, &iosb);
+    if (!err && !NT_SUCCESS(iosb.Status))
+        err = Ext2LinuxError(iosb.Status);
+    {
+        int flusherr = ext2_flush_device(bdev);
+        if (!err && flusherr)
+            err = flusherr;
+    }
+    return err;
 }
 
 /*

@@ -1,0 +1,131 @@
+Opened log file 'C:\dev\Ext4Fsd\dumps\an_090626-15093-01.txt'
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.016 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.063 seconds
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\090626-15093-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: TriageDumpDataExtArray.HeaderSize is 0
+WARNING: Failed to read dump data exension data
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff804`b0400000 PsLoadedModuleList = 0xfffff804`b12f53d0
+Debug session time: Sun Sep  6 16:22:11.832 2026 (UTC + 2:00)
+System Uptime: 0 days 0:43:49.827
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+........................
+Loading User Symbols
+
+Loading unloaded module list
+...................................
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+For analysis of this file, run !analyze -v
+9: kd> .reload /f Ext2Fsd; !analyze -v; kv 50; lmvm Ext2Fsd; q
+
+"Ext2Fsd" was not found in the image list.
+Debugger will attempt to load "Ext2Fsd" at given base 00000000`00000000.
+
+Please provide the full image name, including the extension (i.e. kernel32.dll)
+for more reliable results.Base address and size overrides can be given as
+.reload <image.ext>=<base>,<size>.
+Unable to load image Ext2Fsd, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for Ext2Fsd
+*** ERROR: Module load completed but symbols could not be loaded for Ext2Fsd
+Unable to add module at 00000000`00000000
+analyze is not extension gallery command
+No export analyze found
+Child-SP          RetAddr               : Args to Child                                                           : Call Site
+ffffcc07`37367440 fffff804`460a6fce     : 00000000`00000080 00000000`00000000 ffffb589`17a8c080 ffffb589`216c41b0 : nt!ExReleaseFastMutex+0x9f
+ffffcc07`373674b0 fffff804`460a69fe     : ffffb589`216c41b0 ffffb589`187cba60 fffff804`460a6920 fffff804`b1239d00 : Ext2Fsd!Ext2TakePendingJournalHandle+0xae
+ffffcc07`373674f0 fffff804`b08950aa     : ffffb589`216c41b0 fffff804`460a6920 ffffcd00`00000000 ffffa080`71ca2180 : Ext2Fsd!Ext2KjournaldThread+0xde
+ffffcc07`37367570 fffff804`b0aaf354     : ffffa080`71ca2180 ffffb589`17a8c080 fffff804`b0895050 fffff804`b0650c20 : nt!PspSystemThreadStartup+0x5a
+ffffcc07`373675c0 00000000`00000000     : ffffcc07`37368000 ffffcc07`37361000 00000000`00000000 00000000`00000000 : nt!KiStartSystemThread+0x34
+start             end                 module name
+fffff804`46080000 fffff804`4619d000   Ext2Fsd    (private pdb symbols)  c:\dev\ext4fsd\ext4fsd\debug\x64\Ext2Fsd.pdb
+    Loaded symbol image file: Ext2Fsd.sys
+    Mapped memory image file: c:\dev\ext4fsd\dumps\bin\Ext2Fsd.sys
+    Image path: Ext2Fsd.sys
+    Image name: Ext2Fsd.sys
+    Timestamp:        Sun Sep  6 15:53:58 2026 (6A9D7076)
+    CheckSum:         001224FD
+    ImageSize:        0011D000
+    File version:     0.71.0.0
+    Product version:  0.71.0.0
+    File flags:       0 (Mask 3F)
+    File OS:          40004 NT Win32
+    File type:        3.8 Driver
+    File date:        00000000.00000000
+    Translations:     0409.04b0
+    Information from resource tables:
+        CompanyName:      Ext2Fsd Group (www.ext2fsd.com)
+        ProductName:      Ext4 File System Driver
+        InternalName:     Ext2Fsd.sys
+        OriginalFilename: Ext2Fsd.sys
+        ProductVersion:   0.71.0.0
+        FileVersion:      0.71.0.0
+        PrivateBuild:     
+        SpecialBuild:     
+        FileDescription:  Ext4 File System Driver for Windows
+        LegalCopyright:   Copyright (C) 2002-2017 Matt Wu <matt@ext2fsd.com>
+        LegalTrademarks:  
+        Comments:         Bo Branten <bosse@accum.se>
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'

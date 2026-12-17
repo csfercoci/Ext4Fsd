@@ -1,0 +1,360 @@
+Opened log file 'C:\dev\Ext4Fsd\dumps\an_090626-15093-01d.txt'
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.031 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.016 seconds
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\090626-15093-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: TriageDumpDataExtArray.HeaderSize is 0
+WARNING: Failed to read dump data exension data
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff804`b0400000 PsLoadedModuleList = 0xfffff804`b12f53d0
+Debug session time: Sun Sep  6 16:22:11.832 2026 (UTC + 2:00)
+System Uptime: 0 days 0:43:49.827
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+........................
+Loading User Symbols
+
+Loading unloaded module list
+...................................
+NatVis script successfully loaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+For analysis of this file, run !analyze -v
+9: kd> .reload /f Ext2Fsd.sys; dt -v Ext2Fsd!mutex; dt nt!_FAST_MUTEX; dt -v Ext2Fsd!journal_s j_checkpoint_mutex; ?? sizeof(mutex); ?? sizeof(_FAST_MUTEX); uf nt!ExReleaseFastMutex; q
+struct mutex, 1 elements, 0x38 bytes
+   +0x000 lock             : struct _FAST_MUTEX, 5 elements, 0x38 bytes
+   +0x000 Count            : Int4B
+   +0x008 Owner            : Ptr64 Void
+   +0x010 Contention       : Uint4B
+   +0x018 Event            : _KEVENT
+   +0x030 OldIrql          : Uint4B
+struct journal_s, 59 elements, 0x550 bytes
+   +0x180 j_checkpoint_mutex : struct mutex, 1 elements, 0x38 bytes
+unsigned int64 0x38
+unsigned int64 0x38
+nt!ExReleaseFastMutex:
+fffff804`b0713fb0 48895c2418      mov     qword ptr [rsp+18h],rbx
+fffff804`b0713fb5 55              push    rbp
+fffff804`b0713fb6 56              push    rsi
+fffff804`b0713fb7 57              push    rdi
+fffff804`b0713fb8 4154            push    r12
+fffff804`b0713fba 4155            push    r13
+fffff804`b0713fbc 4156            push    r14
+fffff804`b0713fbe 4157            push    r15
+fffff804`b0713fc0 4883ec30        sub     rsp,30h
+fffff804`b0713fc4 0fb66930        movzx   ebp,byte ptr [rcx+30h]
+fffff804`b0713fc8 33ff            xor     edi,edi
+fffff804`b0713fca 48897908        mov     qword ptr [rcx+8],rdi
+fffff804`b0713fce 33c0            xor     eax,eax
+fffff804`b0713fd0 488bd9          mov     rbx,rcx
+fffff804`b0713fd3 be01000000      mov     esi,1
+fffff804`b0713fd8 f00fb131        lock cmpxchg dword ptr [rcx],esi
+fffff804`b0713fdc 0f84c1000000    je      nt!ExReleaseFastMutex+0xf3 (fffff804`b07140a3)
+
+nt!ExReleaseFastMutex+0x32:
+fffff804`b0713fe2 48897c2478      mov     qword ptr [rsp+78h],rdi
+
+nt!ExReleaseFastMutex+0x37:
+fffff804`b0713fe7 8bd0            mov     edx,eax
+fffff804`b0713fe9 b9ffffffff      mov     ecx,0FFFFFFFFh
+fffff804`b0713fee 83e202          and     edx,2
+fffff804`b0713ff1 0f45ce          cmovne  ecx,esi
+fffff804`b0713ff4 03c8            add     ecx,eax
+fffff804`b0713ff6 f00fb10b        lock cmpxchg dword ptr [rbx],ecx
+fffff804`b0713ffa 75eb            jne     nt!ExReleaseFastMutex+0x37 (fffff804`b0713fe7)
+
+nt!ExReleaseFastMutex+0x4c:
+fffff804`b0713ffc 85d2            test    edx,edx
+fffff804`b0713ffe 0f859f000000    jne     nt!ExReleaseFastMutex+0xf3 (fffff804`b07140a3)
+
+nt!ExReleaseFastMutex+0x54:
+fffff804`b0714004 65488b042588010000 mov   rax,qword ptr gs:[188h]
+fffff804`b071400d 440fb6a8c3000000 movzx   r13d,byte ptr [rax+0C3h]
+fffff804`b0714015 450f20c4        mov     r12,cr8
+fffff804`b0714019 b802000000      mov     eax,2
+fffff804`b071401e 440f22c0        mov     cr8,rax
+fffff804`b0714022 393d382dcb00    cmp     dword ptr [nt!KiIrqlFlags (fffff804`b13c6d60)],edi
+fffff804`b0714028 0f8534010000    jne     nt!ExReleaseFastMutex+0x1b2 (fffff804`b0714162)
+
+nt!ExReleaseFastMutex+0x7e:
+fffff804`b071402e 654c8b3c2520000000 mov   r15,qword ptr gs:[20h]
+fffff804`b0714037 488d4b18        lea     rcx,[rbx+18h]
+fffff804`b071403b e840020000      call    nt!KiAcquireKobjectLockSafe (fffff804`b0714280)
+fffff804`b0714040 4c8d7320        lea     r14,[rbx+20h]
+fffff804`b0714044 89731c          mov     dword ptr [rbx+1Ch],esi
+fffff804`b0714047 498b36          mov     rsi,qword ptr [r14]
+
+nt!ExReleaseFastMutex+0x9a:
+fffff804`b071404a 493bf6          cmp     rsi,r14
+fffff804`b071404d 7429            je      nt!ExReleaseFastMutex+0xc8 (fffff804`b0714078)
+
+nt!ExReleaseFastMutex+0x9f:
+fffff804`b071404f 488b16          mov     rdx,qword ptr [rsi]
+fffff804`b0714052 488bc6          mov     rax,rsi
+fffff804`b0714055 488bf2          mov     rsi,rdx
+fffff804`b0714058 488b4808        mov     rcx,qword ptr [rax+8]
+fffff804`b071405c 48394208        cmp     qword ptr [rdx+8],rax
+fffff804`b0714060 7509            jne     nt!ExReleaseFastMutex+0xbb (fffff804`b071406b)
+
+nt!ExReleaseFastMutex+0xb2:
+fffff804`b0714062 483901          cmp     qword ptr [rcx],rax
+fffff804`b0714065 0f84c5000000    je      nt!ExReleaseFastMutex+0x180 (fffff804`b0714130)
+
+nt!ExReleaseFastMutex+0xbb:
+fffff804`b071406b b903000000      mov     ecx,3
+fffff804`b0714070 cd29            int     29h
+
+nt!ExReleaseFastMutex+0xc2:
+fffff804`b0714072 836b1c01        sub     dword ptr [rbx+1Ch],1
+fffff804`b0714076 75d2            jne     nt!ExReleaseFastMutex+0x9a (fffff804`b071404a)
+
+nt!ExReleaseFastMutex+0xc8:
+fffff804`b0714078 f08163187fffffff lock and dword ptr [rbx+18h],0FFFFFF7Fh
+fffff804`b0714080 4584ed          test    r13b,r13b
+fffff804`b0714083 0f85ea000000    jne     nt!ExReleaseFastMutex+0x1c3 (fffff804`b0714173)
+
+nt!ExReleaseFastMutex+0xd9:
+fffff804`b0714089 be01000000      mov     esi,1
+fffff804`b071408e 4488642420      mov     byte ptr [rsp+20h],r12b
+fffff804`b0714093 448bce          mov     r9d,esi
+fffff804`b0714096 448bc6          mov     r8d,esi
+fffff804`b0714099 33d2            xor     edx,edx
+fffff804`b071409b 498bcf          mov     rcx,r15
+fffff804`b071409e e83d020000      call    nt!KiExitDispatcher (fffff804`b07142e0)
+
+nt!ExReleaseFastMutex+0xf3:
+fffff804`b07140a3 833db62ccb0000  cmp     dword ptr [nt!KiIrqlFlags (fffff804`b13c6d60)],0
+fffff804`b07140aa 740d            je      nt!ExReleaseFastMutex+0x109 (fffff804`b07140b9)
+
+nt!ExReleaseFastMutex+0xfc:
+fffff804`b07140ac 440f20c1        mov     rcx,cr8
+fffff804`b07140b0 400fb6d5        movzx   edx,bpl
+fffff804`b07140b4 e83f0f1e00      call    nt!KiLowerIrqlProcessIrqlFlags (fffff804`b08f4ff8)
+
+nt!ExReleaseFastMutex+0x109:
+fffff804`b07140b9 440f22c5        mov     cr8,rbp
+fffff804`b07140bd 654c8b142588010000 mov   r10,qword ptr gs:[188h]
+fffff804`b07140c6 fa              cli
+fffff804`b07140c7 4d8b8270040000  mov     r8,qword ptr [r10+470h]
+fffff804`b07140ce 4c8bcb          mov     r9,rbx
+fffff804`b07140d1 48bdfcffffffffffff7f mov rbp,7FFFFFFFFFFFFFFCh
+fffff804`b07140db 8bc7            mov     eax,edi
+fffff804`b07140dd 4c23cd          and     r9,rbp
+
+nt!ExReleaseFastMutex+0x130:
+fffff804`b07140e0 410fb6480c      movzx   ecx,byte ptr [r8+0Ch]
+fffff804`b07140e5 3bc1            cmp     eax,ecx
+fffff804`b07140e7 7320            jae     nt!ExReleaseFastMutex+0x159 (fffff804`b0714109)
+
+nt!ExReleaseFastMutex+0x139:
+fffff804`b07140e9 8bc8            mov     ecx,eax
+fffff804`b07140eb 4c6bd958        imul    r11,rcx,58h
+fffff804`b07140ef 4d03d8          add     r11,r8
+fffff804`b07140f2 498b5310        mov     rdx,qword ptr [r11+10h]
+fffff804`b07140f6 488bca          mov     rcx,rdx
+fffff804`b07140f9 4823cd          and     rcx,rbp
+fffff804`b07140fc 493bc9          cmp     rcx,r9
+fffff804`b07140ff 0f84ac000000    je      nt!ExReleaseFastMutex+0x201 (fffff804`b07141b1)
+
+nt!ExReleaseFastMutex+0x155:
+fffff804`b0714105 ffc0            inc     eax
+fffff804`b0714107 ebd7            jmp     nt!ExReleaseFastMutex+0x130 (fffff804`b07140e0)
+
+nt!ExReleaseFastMutex+0x159:
+fffff804`b0714109 418b4278        mov     eax,dword ptr [r10+78h]
+fffff804`b071410d 0fbae010        bt      eax,10h
+fffff804`b0714111 0f82e3000000    jb      nt!ExReleaseFastMutex+0x24a (fffff804`b07141fa)
+
+nt!ExReleaseFastMutex+0x167:
+fffff804`b0714117 4533c9          xor     r9d,r9d
+fffff804`b071411a 48897c2420      mov     qword ptr [rsp+20h],rdi
+fffff804`b071411f 4c8bc3          mov     r8,rbx
+fffff804`b0714122 498bd2          mov     rdx,r10
+fffff804`b0714125 b962010000      mov     ecx,162h
+fffff804`b071412a e8718f1e00      call    nt!KeBugCheckEx (fffff804`b08fd0a0)
+fffff804`b071412f cc              int     3
+
+nt!ExReleaseFastMutex+0x180:
+fffff804`b0714130 488911          mov     qword ptr [rcx],rdx
+fffff804`b0714133 48894a08        mov     qword ptr [rdx+8],rcx
+fffff804`b0714137 0fb64810        movzx   ecx,byte ptr [rax+10h]
+fffff804`b071413b 80f901          cmp     cl,1
+fffff804`b071413e 7557            jne     nt!ExReleaseFastMutex+0x1e7 (fffff804`b0714197)
+
+nt!ExReleaseFastMutex+0x190:
+fffff804`b0714140 440fb74012      movzx   r8d,word ptr [rax+12h]
+fffff804`b0714145 4c8d4c2478      lea     r9,[rsp+78h]
+fffff804`b071414a 488bd0          mov     rdx,rax
+fffff804`b071414d 498bcf          mov     rcx,r15
+fffff804`b0714150 e88b6cfbff      call    nt!KiTryUnwaitThread (fffff804`b06cade0)
+fffff804`b0714155 84c0            test    al,al
+fffff804`b0714157 0f84edfeffff    je      nt!ExReleaseFastMutex+0x9a (fffff804`b071404a)
+
+nt!ExReleaseFastMutex+0x1ad:
+fffff804`b071415d e910ffffff      jmp     nt!ExReleaseFastMutex+0xc2 (fffff804`b0714072)
+
+nt!ExReleaseFastMutex+0x1b2:
+fffff804`b0714162 0fb6d0          movzx   edx,al
+fffff804`b0714165 410fb6cc        movzx   ecx,r12b
+fffff804`b0714169 e8ee0e1e00      call    nt!KiRaiseIrqlProcessIrqlFlags (fffff804`b08f505c)
+fffff804`b071416e e9bbfeffff      jmp     nt!ExReleaseFastMutex+0x7e (fffff804`b071402e)
+
+nt!ExReleaseFastMutex+0x1c3:
+fffff804`b0714173 498b8f082d0000  mov     rcx,qword ptr [r15+2D08h]
+fffff804`b071417a 4885c9          test    rcx,rcx
+fffff804`b071417d 0f8406ffffff    je      nt!ExReleaseFastMutex+0xd9 (fffff804`b0714089)
+
+nt!ExReleaseFastMutex+0x1d3:
+fffff804`b0714183 4881c128ffffff  add     rcx,0FFFFFFFFFFFFFF28h
+fffff804`b071418a 488bd3          mov     rdx,rbx
+fffff804`b071418d e8ca68fbff      call    nt!KeAbPreWakeupThread (fffff804`b06caa5c)
+fffff804`b0714192 e9f2feffff      jmp     nt!ExReleaseFastMutex+0xd9 (fffff804`b0714089)
+
+nt!ExReleaseFastMutex+0x1e7:
+fffff804`b0714197 80f902          cmp     cl,2
+fffff804`b071419a 7576            jne     nt!ExReleaseFastMutex+0x262 (fffff804`b0714212)
+
+nt!ExReleaseFastMutex+0x1ec:
+fffff804`b071419c c6401105        mov     byte ptr [rax+11h],5
+fffff804`b07141a0 488bd0          mov     rdx,rax
+fffff804`b07141a3 488b4818        mov     rcx,qword ptr [rax+18h]
+fffff804`b07141a7 e854d7f0ff      call    nt!KiInsertQueueInternal (fffff804`b0621900)
+fffff804`b07141ac e9c1feffff      jmp     nt!ExReleaseFastMutex+0xc2 (fffff804`b0714072)
+
+nt!ExReleaseFastMutex+0x201:
+fffff804`b07141b1 41807b1a00      cmp     byte ptr [r11+1Ah],0
+fffff804`b07141b6 0f8449ffffff    je      nt!ExReleaseFastMutex+0x155 (fffff804`b0714105)
+
+nt!ExReleaseFastMutex+0x20c:
+fffff804`b07141bc f6c201          test    dl,1
+fffff804`b07141bf 0f8540ffffff    jne     nt!ExReleaseFastMutex+0x155 (fffff804`b0714105)
+
+nt!ExReleaseFastMutex+0x215:
+fffff804`b07141c5 448bce          mov     r9d,esi
+fffff804`b07141c8 41c6431a00      mov     byte ptr [r11+1Ah],0
+fffff804`b07141cd 4c8bc3          mov     r8,rbx
+fffff804`b07141d0 48897c2420      mov     qword ptr [rsp+20h],rdi
+fffff804`b07141d5 498bd2          mov     rdx,r10
+fffff804`b07141d8 498d4b10        lea     rcx,[r11+10h]
+fffff804`b07141dc e8af32f6ff      call    nt!KiAbEntryFreeAndEnableInterrupts (fffff804`b0677490)
+
+nt!ExReleaseFastMutex+0x231:
+fffff804`b07141e1 488b9c2480000000 mov     rbx,qword ptr [rsp+80h]
+fffff804`b07141e9 4883c430        add     rsp,30h
+fffff804`b07141ed 415f            pop     r15
+fffff804`b07141ef 415e            pop     r14
+fffff804`b07141f1 415d            pop     r13
+fffff804`b07141f3 415c            pop     r12
+fffff804`b07141f5 5f              pop     rdi
+fffff804`b07141f6 5e              pop     rsi
+fffff804`b07141f7 5d              pop     rbp
+fffff804`b07141f8 c3              ret
+
+nt!ExReleaseFastMutex+0x24a:
+fffff804`b07141fa 65488b0c2520000000 mov   rcx,qword ptr gs:[20h]
+fffff804`b0714203 4c8b81b88e0000  mov     r8,qword ptr [rcx+8EB8h]
+fffff804`b071420a 4d85c0          test    r8,r8
+fffff804`b071420d 7521            jne     nt!ExReleaseFastMutex+0x280 (fffff804`b0714230)
+
+nt!ExReleaseFastMutex+0x25f:
+fffff804`b071420f fb              sti
+fffff804`b0714210 ebcf            jmp     nt!ExReleaseFastMutex+0x231 (fffff804`b07141e1)
+
+nt!ExReleaseFastMutex+0x262:
+fffff804`b0714212 80f904          cmp     cl,4
+fffff804`b0714215 743a            je      nt!ExReleaseFastMutex+0x2a1 (fffff804`b0714251)
+
+nt!ExReleaseFastMutex+0x267:
+fffff804`b0714217 4533c9          xor     r9d,r9d
+fffff804`b071421a 41b800010000    mov     r8d,100h
+fffff804`b0714220 488bd0          mov     rdx,rax
+fffff804`b0714223 498bcf          mov     rcx,r15
+fffff804`b0714226 e8b56bfbff      call    nt!KiTryUnwaitThread (fffff804`b06cade0)
+fffff804`b071422b e91afeffff      jmp     nt!ExReleaseFastMutex+0x9a (fffff804`b071404a)
+
+nt!ExReleaseFastMutex+0x280:
+fffff804`b0714230 410f0d08        prefetchw [r8]
+fffff804`b0714234 418b00          mov     eax,dword ptr [r8]
+
+nt!ExReleaseFastMutex+0x287:
+fffff804`b0714237 8bd0            mov     edx,eax
+fffff804`b0714239 0fbaf215        btr     edx,15h
+fffff804`b071423d f0410fb110      lock cmpxchg dword ptr [r8],edx
+fffff804`b0714242 75f3            jne     nt!ExReleaseFastMutex+0x287 (fffff804`b0714237)
+
+nt!ExReleaseFastMutex+0x294:
+fffff804`b0714244 0fbae015        bt      eax,15h
+fffff804`b0714248 73c5            jae     nt!ExReleaseFastMutex+0x25f (fffff804`b071420f)
+
+nt!ExReleaseFastMutex+0x29a:
+fffff804`b071424a e84141f6ff      call    nt!KiRemoveSystemWorkPriorityKick (fffff804`b0678390)
+fffff804`b071424f ebbe            jmp     nt!ExReleaseFastMutex+0x25f (fffff804`b071420f)
+
+nt!ExReleaseFastMutex+0x2a1:
+fffff804`b0714251 c6401105        mov     byte ptr [rax+11h],5
+fffff804`b0714255 488d5318        lea     rdx,[rbx+18h]
+fffff804`b0714259 897b1c          mov     dword ptr [rbx+1Ch],edi
+fffff804`b071425c 4c8bc0          mov     r8,rax
+fffff804`b071425f 488b4818        mov     rcx,qword ptr [rax+18h]
+fffff804`b0714263 e8b8b7efff      call    nt!KeInsertQueueDpc (fffff804`b060fa20)
+fffff804`b0714268 e9ddfdffff      jmp     nt!ExReleaseFastMutex+0x9a (fffff804`b071404a)
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'

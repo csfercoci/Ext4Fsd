@@ -455,11 +455,57 @@ static inline int need_resched() {
 
 typedef struct mutex {
     FAST_MUTEX  lock;
+    KMUTEX      passive_lock;
+    BOOLEAN     passive;
 } mutex_t;
 
-#define mutex_init(x)   ExInitializeFastMutex(&((x)->lock))
-#define mutex_lock(x)   ExAcquireFastMutex(&((x)->lock))
-#define mutex_unlock(x) ExReleaseFastMutex(&((x)->lock))
+static inline void mutex_init(struct mutex *m)
+{
+    m->passive = FALSE;
+    ExInitializeFastMutex(&m->lock);
+}
+
+/* Only the journal checkpoint mutex uses this mode: it spans Cc I/O. */
+static inline void mutex_init_passive(struct mutex *m)
+{
+    m->passive = TRUE;
+    KeInitializeMutex(&m->passive_lock, 0);
+}
+
+static inline void mutex_lock(struct mutex *m)
+{
+    if (m->passive) {
+        ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+        KeEnterCriticalRegion();
+        KeWaitForSingleObject(&m->passive_lock, Executive, KernelMode, FALSE, NULL);
+    } else {
+        ExAcquireFastMutex(&m->lock);
+    }
+}
+
+static inline void mutex_unlock(struct mutex *m)
+{
+    if (m->passive) {
+        KeReleaseMutex(&m->passive_lock, FALSE);
+        KeLeaveCriticalRegion();
+    } else {
+        ExReleaseFastMutex(&m->lock);
+    }
+}
+
+static inline int mutex_trylock_passive(struct mutex *m)
+{
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    timeout.QuadPart = 0;
+    KeEnterCriticalRegion();
+    status = KeWaitForSingleObject(&m->passive_lock, Executive, KernelMode,
+                                  FALSE, &timeout);
+    if (status == STATUS_SUCCESS)
+        return TRUE;
+    KeLeaveCriticalRegion();
+    return FALSE;
+}
 
 
 //
@@ -561,6 +607,7 @@ struct block_device {
     struct rb_root          bd_bh_root; /* buffer_head red-black tree root */
     LIST_ENTRY              bd_bh_free; /* reaper list */
     KEVENT                  bd_bh_notify; /* notification event for cleanup */
+    volatile LONG           bd_staging; /* in-flight BH staging count */
 };
 
 //
@@ -718,6 +765,8 @@ typedef void (bh_end_io_t)(struct buffer_head *bh, int uptodate);
 struct buffer_head {
     LIST_ENTRY    b_link;                   /* to be added to reaper list */
     unsigned long b_state;		            /* buffer state bitmap (see above) */
+    void *volatile b_lock_owner;            /* thread owning BH_Lock */
+    LONG          b_lock_failed_reentry;    /* legacy nested attempts by owner */
     struct page *b_page;                    /* the page this bh is mapped to */
     PMDL         b_mdl;                     /* MDL of the locked buffer */
     void	    *b_bcb;                     /* BCB of the buffer */
@@ -728,6 +777,15 @@ struct buffer_head {
     blkcnt_t b_blocknr;		        /* start block number */
     size_t        b_size;			        /* size of mapping */
     char *        b_data;			        /* pointer to data within the page */
+    BOOLEAN       b_owned_data;             /* pool image, never a Cc alias */
+    BOOLEAN       b_detached;               /* transaction snapshot, not in bh tree */
+    BOOLEAN       b_journal_managed;        /* live metadata is never home writeback */
+    atomic_t      b_journal_refs;           /* live image has uncheckpointed snapshots */
+    struct buffer_head *b_journal_home;     /* snapshot pins live read-coherent image */
+    volatile LONG64 b_mutation_generation; /* live capture order, caller serializes bytes */
+    volatile LONG64 b_committed_generation; /* latest durable snapshot for this home */
+    volatile LONG64 b_revoke_generation;   /* latest free, shared with capture order */
+    LONG64        b_generation;            /* detached image capture generation */
     bh_end_io_t *b_end_io;		        /* I/O completion */
     void *b_private;		                /* reserved for b_end_io */
     // struct list_head b_assoc_buffers;    /* associated with another mapping */
@@ -834,6 +892,17 @@ void unmap_underlying_metadata(struct block_device *bdev, sector_t block);
 void mark_buffer_async_write(struct buffer_head *bh);
 void invalidate_bdev(struct block_device *);
 int sync_blockdev(struct block_device *bdev);
+/* Stage dirty nonjournal BHs to Cc; no cache flush or device barrier.
+ * PASSIVE_LEVEL, with bd_bh_lock and s_gd_lock released. Returns -errno. */
+int ext2_flush_dirty_buffers(struct block_device *bdev);
+int ext2_flush_device(struct block_device *bdev);
+/* Route no-handle metadata through an active journal, or permit direct
+ * staging after clean journal detach. Caller serializes metadata bytes. */
+int ext2_journal_dirty_metadata(void *icb, struct buffer_head *bh);
+int ext2_journal_pending_free(void *icb, struct buffer_head *bitmap,
+                            sector_t first, unsigned long count);
+void ext2_journal_mask_pending_frees(struct super_block *sb, sector_t first,
+                                    unsigned long count, unsigned long *bits);
 void __wait_on_buffer(struct buffer_head *);
 wait_queue_head_t *bh_waitq_head(struct buffer_head *bh);
 int fsync_bdev(struct block_device *);
@@ -845,6 +914,7 @@ struct buffer_head *__find_get_block(struct block_device *bdev, sector_t block,
                                                  unsigned long size);
 struct buffer_head *get_block_bh(struct block_device *bdev, sector_t block,
                                  unsigned long size, int zero);
+struct buffer_head *clone_metadata_bh(struct buffer_head *bh);
 struct buffer_head *__getblk(struct block_device *bdev, sector_t block,
                                          unsigned long size);
 void __brelse(struct buffer_head *);
@@ -856,6 +926,8 @@ struct buffer_head *alloc_buffer_head(gfp_t gfp_flags);
 void free_buffer_head(struct buffer_head * bh);
 void unlock_buffer(struct buffer_head *bh);
 void __lock_buffer(struct buffer_head *bh);
+int try_lock_buffer(struct buffer_head *bh);
+int buffer_lock_owned(struct buffer_head *bh);
 void ll_rw_block(int, int, struct buffer_head * bh[]);
 int sync_dirty_buffer(struct buffer_head *bh);
 int submit_bh(int, struct buffer_head *);
@@ -1028,7 +1100,7 @@ static inline void wait_on_buffer(struct buffer_head *bh)
 static inline void lock_buffer(struct buffer_head *bh)
 {
     might_sleep();
-    if (test_set_buffer_locked(bh))
+    if (!try_lock_buffer(bh))
         __lock_buffer(bh);
 }
 

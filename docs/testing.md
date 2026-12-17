@@ -2,7 +2,79 @@
 
 ## Unit tests (host)
 
-`tests/build_test.bat` — 17/17 header-level tests (sb, dir, extents, image). Run from VS 2026 dev cmd prompt.
+From an MSVC developer command prompt, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_host_tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_group_geometry_test.ps1
+```
+
+This compiles extracted buffer and journal-mount/orphan functions with host
+stubs and checks selected failure paths. The historical
+`tests/build_test.bat` is not present in this branch.
+The geometry test checks the actual group-length helper against a per-block
+oracle, including 1 KiB filesystem offsets and 64-bit boundaries. It does not
+exercise the full allocator or a real block bitmap.
+
+## Simulated host integration tests
+
+From an MSVC developer command prompt, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_buffer_integration.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_journal_tag_test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_journal_commit_integration.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_free_block_integration.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_orphan_chain_regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_orphan_replay_tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_journal_lifecycle_regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_journal_request_regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_flush_regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_volume_flush_guard.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_overwrite_ea_guard_test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_indirect_truncate_guard_test.ps1
+ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_indirect_zero_guard_test.ps1
+ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_symlink_truncate_guard.ps1
++powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_abort_status_test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_xattr_inode_regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_xattr_parser_test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_xattr_cow_test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_crc32c_regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\metadata_bypass_test.ps1
+```
+
+The buffer simulation exercises sequences of reads, writes and zeroing on a
+mock cache. The block-free simulation checks selected invalid ranges and a
+valid cross-group free against in-memory bitmaps. The journal simulations use
+the actual commit writer and tag counter with in-memory storage, checking
+Linux-format tags, multiple descriptors, revoke-only transactions, escape flags
+and superblock publication ordering. The orphan-chain regression covers the
+previously reproduced out-of-order removals, stale inode copies and selected
+injected failures; the orphan-replay harness tests in-memory mount replay and
+additional injected failures. The CRC32C test checks the extracted production
+algorithm against a known vector and an independent bitwise implementation,
+forcing the table path and also testing SSE4.2 on supported processors;
+other tests mock locks, checksums and I/O as applicable.
+These tests do **not** establish Linux interoperability, concurrent kernel I/O,
+journal rollback, crash consistency or durability. Real ext volumes, fault
+injection, power-loss recovery and Linux cross-mount tests remain necessary.
+
+## I/O integration smoke test
+
+After building, rebooting and installing the driver **in the VM**, mount an
+expendable ext volume (for example `E:`) and run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\io_integration.ps1 -Root E:\
+```
+
+The test accepts a volume root such as `E:\`; it refuses the Windows system
+volume and drive aliases. It writes and reads files of
+1, 4097, 262144 and 1048576 bytes, then renames, truncates and deletes them.
+It uses a uniquely named test directory and cleans up only that directory.
+It does not install the driver, simulate allocation failures, exercise power
+loss recovery, persistence across remount, or unload safety. Use Driver
+Verifier and storage fault injection for failure paths.
 
 ## VM testing
 
@@ -46,6 +118,8 @@ vmrun -T ws -vp $vp -gu csfercoci -gp cristian CopyFileFromGuestToHost $vm 'C:\T
 
 ### Important: reboot before installing new builds
 
-Filesystem drivers cannot be unloaded while volumes are mounted (`sc stop` fails with 1052). **Always reboot the VM before installing a new driver build.** After reboot, the service is STOPPED and `C:\Windows\System32\drivers\Ext2Fsd.sys` is unlocked.
+Runtime unload is disabled pending a complete volume-lifetime implementation.
+**Reboot the VM before installing a new driver build.** After reboot, the
+service is STOPPED and `C:\Windows\System32\drivers\Ext2Fsd.sys` is unlocked.
 
 If you try to `Copy-Item` a new `.sys` over a running driver, the copy will silently fail (file locked). The service will continue running the old image.

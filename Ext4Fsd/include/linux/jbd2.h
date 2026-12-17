@@ -756,6 +756,18 @@ struct journal_s
 	 * @j_flags: General journaling state flags [j_state_lock]
 	 */
 	unsigned long		j_flags;
+    LONG                j_active_handles;  /* checkpoint mutex, no commit during mutation */
+    LONG64              j_handle_cohort;   /* overlapping handles share one atomic cohort */
+    void               *j_active_handle_list; /* checkpoint mutex, owning-thread fsync guard */
+    BOOLEAN             j_admission_closed; /* starts fail rather than wait under caller locks */
+    BOOLEAN             j_closing;          /* permanent teardown admission barrier */
+    LONG64              j_closed_cohort;
+    LONG64              j_durable_cohort;
+    LONG                j_handle_users;     /* includes stop-side cleanup */
+    KEVENT              j_cohort_changed;   /* notification event, predicate under checkpoint mutex */
+    void               *j_force_waiters;    /* stack-owned waiter list, checkpoint mutex */
+    KSPIN_LOCK          j_pending_free_lock;
+    void               *j_pending_frees;
 
 	/**
 	 * @j_errno:
@@ -1124,9 +1136,11 @@ struct journal_s
 	struct transaction_stats_s j_stats;
 
 	/**
-	 * @j_failed_commit: Failed journal commit ID.
+	 * @j_failed_commit: Failed journal commit ID (zero is valid).
+	 * @j_failed_commit_set: Whether a failed commit was recorded.
 	 */
 	unsigned int		j_failed_commit;
+	int			j_failed_commit_set;
 
 	/**
 	 * @j_private:
@@ -1495,6 +1509,9 @@ int jbd2_trans_will_send_data_barrier(journal_t *journal, tid_t tid);
 void __jbd2_log_wait_for_space(journal_t *journal);
 extern void __jbd2_journal_drop_transaction(journal_t *, transaction_t *);
 extern int jbd2_cleanup_journal_tail(journal_t *);
+void ext2_journal_release_pending_frees(journal_t *journal, LONG64 cohort, int teardown);
+void ext2_journal_close_admission(journal_t *journal);
+void ext2_journal_wait_quiescent(journal_t *journal);
 
 /*
  * is_journal_abort
@@ -1508,7 +1525,11 @@ extern int jbd2_cleanup_journal_tail(journal_t *);
 
 static inline int is_journal_aborted(journal_t *journal)
 {
-	return journal->j_flags & JBD2_ABORT;
+    int aborted;
+    read_lock(&journal->j_state_lock);
+    aborted = journal->j_flags & JBD2_ABORT;
+    read_unlock(&journal->j_state_lock);
+    return aborted;
 }
 
 static inline int is_handle_aborted(handle_t *handle)
@@ -1609,8 +1630,7 @@ extern int jbd_blocks_per_page(struct inode *inode);
 
 
 __u32 crc32c(__u32 crc, const __u8 *data, unsigned int length);
-/* Forward declaration — defined in ext4_csum.c, SEH-protected against stale
- * buffer pointers (see ext4_chksum commentary for the BugCheck 0x50 story). */
+/* CRC32C implementation shared with ext4 metadata checksums. */
 struct ext4_sb_info;
 __u32 ext4_chksum(struct ext4_sb_info *sbi, __u32 crc,
                   const void *buffer, unsigned int length);
@@ -1618,9 +1638,6 @@ __u32 ext4_chksum(struct ext4_sb_info *sbi, __u32 crc,
 static inline u32 jbd2_chksum(journal_t *journal, u32 crc,
 			      const void *address, unsigned int length)
 {
-    /* Route through ext4_chksum(NULL, …) which wraps crc32c in __try/__except
-     * so a stale b_data pointer produces a checksum mismatch rather than
-     * BugCheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). */
     return ext4_chksum(NULL, crc, address, length);
 }
 

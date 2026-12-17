@@ -318,7 +318,7 @@ Ext2InvalidateVolumes ( IN PEXT2_IRP_CONTEXT IrpContext )
     PLIST_ENTRY         ListEntry;
 
     ULONG               InputLength = 0;
-    PFILE_OBJECT        FileObject;
+    PFILE_OBJECT        FileObject = NULL;
     PDEVICE_OBJECT      DeviceObject;
     BOOLEAN             GlobalResourceAcquired = FALSE;
 
@@ -374,7 +374,6 @@ Ext2InvalidateVolumes ( IN PEXT2_IRP_CONTEXT IrpContext )
             __leave;
         } else {
             DeviceObject = FileObject->DeviceObject;
-            ObDereferenceObject(FileObject);
         }
 
         ExAcquireResourceExclusiveLite(&Ext2Global->Resource,  TRUE);
@@ -395,8 +394,11 @@ Ext2InvalidateVolumes ( IN PEXT2_IRP_CONTEXT IrpContext )
                 DEBUG(DL_DBG, ( "Ext2InvalidateVolumes: Got Vcb=%xh Vcb->Vpb=%xh "
                                 "Blink = %p &Vcb->Next = %p\n",
                                 Vcb, Vcb->Vpb, ListEntry->Blink, &Vcb->Next));
-                /* dismount the volume */
-                Ext2CheckDismount(IrpContext, Vcb, FALSE);
+                /* Dismount teardown can wait for journal and cache users.
+                 * The list lock cannot be held across that wait, and there
+                 * is not yet a VCB reference that permits dropping it. */
+                Status = STATUS_NOT_SUPPORTED;
+                __leave;
             }
         }
 
@@ -404,6 +406,10 @@ Ext2InvalidateVolumes ( IN PEXT2_IRP_CONTEXT IrpContext )
 
         if (GlobalResourceAcquired) {
             ExReleaseResourceLite(&Ext2Global->Resource);
+        }
+
+        if (FileObject) {
+            ObDereferenceObject(FileObject);
         }
 
         if (!IrpContext->ExceptionInProgress) {
@@ -1531,17 +1537,27 @@ Ext2WriteSymlink (
 {
     NTSTATUS Status = STATUS_SUCCESS;
     PUCHAR   Data = (PUCHAR)(&Mcb->Inode.i_block[0]);
-    BOOLEAN  OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 32);
+    BOOLEAN  OwnsTxn = FALSE;
+    BOOLEAN  Mutated = FALSE;
+
+    Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &OwnsTxn);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     if (Size >= EXT2_LINKLEN_IN_INODE) {
 
         /* initialize inode i_block[] */
         if (0 == Mcb->Inode.i_blocks) {
+            Mutated = TRUE;
             memset(Data, 0, EXT2_LINKLEN_IN_INODE);
             ClearFlag(Mcb->Inode.i_flags, EXT4_EXTENTS_FL);
-            Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+            if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode)) {
+                Status = STATUS_IO_DEVICE_ERROR;
+                goto out;
+            }
         }
 
+        Mutated = TRUE;
         Status = Ext2WriteInode(IrpContext, Vcb, Mcb,
                                 0, Buffer, Size,
                                 FALSE, BytesWritten);
@@ -1554,24 +1570,35 @@ Ext2WriteSymlink (
         /* free inode blocks before writing in line */
         if (Mcb->Inode.i_blocks) {
             LARGE_INTEGER Zero = {0, 0};
-            Ext2TruncateFile(IrpContext, Vcb, Mcb, &Zero);
+            Status = Ext2TruncateFile(IrpContext, Vcb, Mcb, &Zero);
+            if (!NT_SUCCESS(Status))
+                goto out;
         }
 
+        Mutated = TRUE;
         ClearFlag(Mcb->Inode.i_flags, EXT4_EXTENTS_FL);
         memset(Data, 0, EXT2_LINKLEN_IN_INODE);
         RtlCopyMemory(Data, Buffer, Size);
     }
 
     Mcb->Inode.i_size = Size;
-    Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+    if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode)) {
+        Status = STATUS_IO_DEVICE_ERROR;
+        goto out;
+    }
 
     if (BytesWritten) {
         *BytesWritten = Size;
     }
 
 out:
+    if (!NT_SUCCESS(Status) && Mutated && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
     if (OwnsTxn) {
-        Ext2JournalStop(IrpContext, Vcb);
+        NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+            Status = StopStatus;
     }
     return Status;
 }
@@ -1609,15 +1636,11 @@ Ext2SetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
     BOOLEAN             MainResourceAcquired = FALSE;
     BOOLEAN             FcbLockAcquired = FALSE;
     BOOLEAN             OwnsTxn = FALSE;
-
-    {
-        PEXT2_VCB VcbStart = (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension;
-        if (VcbStart && VcbStart->Identifier.Type == EXT2VCB && IsMounted(VcbStart) && !IsVcbReadOnly(VcbStart)) {
-            OwnsTxn = Ext2JournalNestedStart(IrpContext, VcbStart, 32);
-        }
-    }
+    BOOLEAN             FileTruncated = FALSE;
 
     __try {
+
+        Vcb = (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension;
 
         Ccb = IrpContext->Ccb;
         ASSERT(Ccb != NULL);
@@ -1659,7 +1682,17 @@ Ext2SetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
             __leave;
         }
         MainResourceAcquired = TRUE;
-        
+
+        /* Start the journal transaction only after Fcb->MainResource is
+         * held: force commit from a concurrent flush on this file can never
+         * wait on us while we wait on it. */
+        if (!IrpContext->Handle && Vcb && Vcb->Identifier.Type == EXT2VCB &&
+            IsMounted(Vcb) && !IsVcbReadOnly(Vcb)) {
+            Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &OwnsTxn);
+            if (!NT_SUCCESS(Status))
+                __leave;
+        }
+
         InputBuffer  = Irp->AssociatedIrp.SystemBuffer;
         InputBufferLength = IrpSp->Parameters.FileSystemControl.InputBufferLength;
 
@@ -1703,6 +1736,9 @@ Ext2SetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
             LARGE_INTEGER zero = {0};
             Status = Ext2TruncateFile(IrpContext, Vcb, Mcb, &zero);
         }
+        if (!NT_SUCCESS(Status))
+            __leave;
+        FileTruncated = TRUE;
 
         /* decrease dir count of group desc and vcb stat */
         if (S_ISDIR(Mcb->Inode.i_mode)) {
@@ -1715,7 +1751,10 @@ Ext2SetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
         }
 
         /* overwrite inode mode as type SYMLINK */
-        Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+        if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            __leave;
+        }
         SetFlag(Mcb->FileAttr, FILE_ATTRIBUTE_REPARSE_POINT);
 
         Status = Ext2WriteSymlink(IrpContext, Vcb, Mcb, OemNameBuffer,
@@ -1740,6 +1779,15 @@ Ext2SetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
             Ext2FreePool(OemNameBuffer, 'NL2E');
         }
         
+        if (!NT_SUCCESS(Status) && FileTruncated && IrpContext->Handle &&
+            !((handle_t *)IrpContext->Handle)->h_err)
+            ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
+        if (OwnsTxn) {
+            NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+            if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+                Status = StopStatus;
+        }
+
         if (NT_SUCCESS(Status)) {
             Ext2NotifyReportChange(
                 IrpContext,
@@ -1761,9 +1809,6 @@ Ext2SetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
             Ext2ReleaseFcb(ParentDcb);
         }
 
-        if (OwnsTxn) {
-            Ext2JournalStop(IrpContext, (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension);
-        }
     }
 
     return Status;
@@ -1781,7 +1826,11 @@ Ext2TruncateSymlink(
     PUCHAR   data = (PUCHAR)&Mcb->Inode.i_block;
     ULONG    len = (ULONG)Mcb->Inode.i_size;
     LARGE_INTEGER NewSize;
-    BOOLEAN  OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 32);
+    BOOLEAN  OwnsTxn = FALSE;
+
+    status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &OwnsTxn);
+    if (!NT_SUCCESS(status))
+        return status;
     
     if (len < EXT2_LINKLEN_IN_INODE && !Mcb->Inode.i_blocks) {
 
@@ -1799,7 +1848,9 @@ Ext2TruncateSymlink(
     
 out:
     if (OwnsTxn) {
-        Ext2JournalStop(IrpContext, Vcb);
+        NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(status))
+            status = StopStatus;
     }
     return status;
 }
@@ -1827,14 +1878,9 @@ Ext2DeleteReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
     BOOLEAN             OwnsTxn = FALSE;
     
 
-    {
-        PEXT2_VCB VcbStart = (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension;
-        if (VcbStart && VcbStart->Identifier.Type == EXT2VCB && IsMounted(VcbStart) && !IsVcbReadOnly(VcbStart)) {
-            OwnsTxn = Ext2JournalNestedStart(IrpContext, VcbStart, 32);
-        }
-    }
-
     __try {
+
+        Vcb = (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension;
 
         Ccb = IrpContext->Ccb;
         ASSERT(Ccb != NULL);
@@ -1884,6 +1930,13 @@ Ext2DeleteReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
         }
         MainResourceAcquired = TRUE;
 
+        if (!IrpContext->Handle && Vcb && Vcb->Identifier.Type == EXT2VCB &&
+            IsMounted(Vcb) && !IsVcbReadOnly(Vcb)) {
+            Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &OwnsTxn);
+            if (!NT_SUCCESS(Status))
+                __leave;
+        }
+
         Status = Ext2TruncateSymlink(IrpContext, Vcb, Mcb, 0);
         if (!NT_SUCCESS(Status)) {
             __leave;
@@ -1902,6 +1955,12 @@ Ext2DeleteReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
             ExReleaseResourceLite(&Fcb->MainResource);
         }
         
+        if (OwnsTxn) {
+            NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+            if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+                Status = StopStatus;
+        }
+
         if (NT_SUCCESS(Status)) {
             Ext2NotifyReportChange(
                 IrpContext,
@@ -1928,9 +1987,6 @@ Ext2DeleteReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
             Ext2ReleaseFcb(Fcb);
         }
 
-        if (OwnsTxn) {
-            Ext2JournalStop(IrpContext, (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension);
-        }
     }
 
     return Status;
@@ -2249,6 +2305,16 @@ Ext2MountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
             ExAcquireResourceExclusiveLite(&(Ext2Global->Resource), TRUE);
             GlobalDataResourceAcquired = TRUE;
 
+            /*
+             * A mount that passed the early check may have spent time in
+             * disk I/O while unload unregistered the file system. Check
+             * again under the lock used to remove all mounted VCBs.
+             */
+            if (IsFlagOn(Ext2Global->Flags, EXT2_UNLOAD_PENDING)) {
+                Status = STATUS_UNRECOGNIZED_VOLUME;
+                __leave;
+            }
+
             for (List = Ext2Global->VcbList.Flink;
                     List != &Ext2Global->VcbList;
                     List = List->Flink) {
@@ -2309,12 +2375,20 @@ Ext2MountVolume (IN PEXT2_IRP_CONTEXT IrpContext)
             if (Vcb) {
                 Ext2DestroyVcb(Vcb);
             } else {
-                if (Ext2Sb) {
-                    Ext2FreePool(Ext2Sb, EXT2_SB_MAGIC);
-                }
-                if (VolumeDeviceObject) {
-                    IoDeleteDevice(VolumeDeviceObject);
-                    DEC_MEM_COUNT(PS_VCB, VolumeDeviceObject, sizeof(EXT2_VCB));
+                /* Failed initialization may still have live journal users.
+                 * Keep their VCB device extension and superblock until reboot
+                 * instead of freeing storage underneath those users. */
+                if (VolumeDeviceObject &&
+                    ((PEXT2_VCB)VolumeDeviceObject->DeviceExtension)->JournalTeardownLeaked) {
+                    DEBUG(DL_ERR, ("Ext2MountVolume: retaining failed-mount VCB after journal rundown failure\n"));
+                } else {
+                    if (Ext2Sb) {
+                        Ext2FreePool(Ext2Sb, EXT2_SB_MAGIC);
+                    }
+                    if (VolumeDeviceObject) {
+                        IoDeleteDevice(VolumeDeviceObject);
+                        DEC_MEM_COUNT(PS_VCB, VolumeDeviceObject, sizeof(EXT2_VCB));
+                    }
                 }
             }
         }
@@ -2694,9 +2768,12 @@ Ext2CheckDismount (
                 SetFlag(Vpb->Flags, VPB_PERSISTENT );
             }
 
-            Ext2RemoveVcb(Vcb);
             SetLongFlag(Vcb->Flags, VCB_DISMOUNT_PENDING);
         }
+
+        /* Verification can set DISMOUNT_PENDING without unlinking the VCB.
+         * Ext2RemoveVcb also accepts an already self-linked entry. */
+        Ext2RemoveVcb(Vcb);
 
         if (Vpb->ReferenceCount) {
             bTearDown = TRUE;
@@ -2708,7 +2785,8 @@ Ext2CheckDismount (
         DEBUG(DL_DBG, ("Ext2CheckDismount: Vpb: %p bDeleted=%d bTearDown=%d\n",
                         Vpb, bDeleted, bTearDown));
 
-    } else if (bForce) {
+    } else if (bForce &&
+               !FlagOn(Vcb->Flags, VCB_NEW_VPB | VCB_DISMOUNT_PENDING)) {
 
         DEBUG(DL_DBG, ( "Ext2CheckDismount: New/Old Vpb %p/%p Realdevice = %p\n",
                         NewVpb, Vcb->Vpb, Vpb->RealDevice));
@@ -2740,7 +2818,7 @@ Ext2CheckDismount (
 
     if (bDeleted) {
         DEBUG(DL_DBG, ( "Ext2CheckDismount: Deleting vcb %p ...\n", Vcb));
-        Ext2DestroyVcb(Vcb);
+        bDeleted = Ext2DestroyVcb(Vcb);
     }
 
     if (NewVpb != NULL) {

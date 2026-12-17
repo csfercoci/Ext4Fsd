@@ -530,13 +530,6 @@ Ext2SetFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
                (IrpContext->Identifier.Size == sizeof(EXT2_IRP_CONTEXT)));
         DeviceObject = IrpContext->DeviceObject;
 
-        /* start journal txn early; nested ops reuse our handle */
-        Vcb = (PEXT2_VCB) DeviceObject->DeviceExtension;
-        if (Vcb && Vcb->Identifier.Type == EXT2VCB && IsMounted(Vcb) && !IsVcbReadOnly(Vcb)) {
-            OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 32);
-        }
-        Vcb = NULL;
-
         //
         // This request is not allowed on the main device object
         //
@@ -658,6 +651,24 @@ Ext2SetFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
                     __leave;
                 }
                 FcbPagingIoResourceAcquired = TRUE;
+            }
+        }
+
+        /* Start the journal transaction only after every resource this
+         * request may wait for is held: an admitted handle must never wait
+         * on a resource (Fcb/Vcb MainResource) that a concurrent force
+         * commit can hold while waiting for this cohort to retire.
+         * Rename/link take no MainResource here; they open their own
+         * transaction after their (short) FcbLock windows. */
+        if (!IsFlagOn(Fcb->Flags, FCB_PAGE_FILE) &&
+            FileInformationClass != FileRenameInformation &&
+            FileInformationClass != FileLinkInformation) {
+            Vcb = (PEXT2_VCB) DeviceObject->DeviceExtension;
+            if (Vcb && Vcb->Identifier.Type == EXT2VCB && IsMounted(Vcb) &&
+                !IsVcbReadOnly(Vcb)) {
+                Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &OwnsTxn);
+                if (!NT_SUCCESS(Status))
+                    __leave;
             }
         }
 
@@ -1080,6 +1091,13 @@ Ext2SetFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             ExReleaseResourceLite(&Fcb->MainResource);
         }
 
+        if (OwnsTxn) {
+            PEXT2_VCB VcbStop = (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension;
+            NTSTATUS StopStatus = Ext2JournalStop(IrpContext, VcbStop);
+            if (!NT_SUCCESS(StopStatus) && NT_SUCCESS(Status))
+                Status = StopStatus;
+        }
+
         if (!IrpContext->ExceptionInProgress) {
             if (Status == STATUS_PENDING ||
                     Status == STATUS_CANT_WAIT ) {
@@ -1090,10 +1108,6 @@ Ext2SetFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             }
         }
 
-        if (OwnsTxn) {
-            PEXT2_VCB VcbStop = (PEXT2_VCB) IrpContext->DeviceObject->DeviceExtension;
-            Ext2JournalStop(IrpContext, VcbStop);
-        }
     }
 
     return Status;
@@ -1236,7 +1250,34 @@ Ext2TruncateFile(
     BOOLEAN  OwnsTxn = FALSE;
     BOOLEAN  TruncateOrphan = FALSE;
 
-    OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 32);
+    if (!EXT4_SB(&Vcb->sb)->s_journal && !INODE_HAS_EXTENT(&Mcb->Inode))
+        return STATUS_NOT_SUPPORTED;
+
+    /* Reject before changing i_size or orphan state.  Neither indirect
+     * truncate path validates ownership and duplicates across the whole tree,
+     * or bounds the transaction to the available revoke capacity. */
+    if (!INODE_HAS_EXTENT(&Mcb->Inode)) {
+        ULONG i;
+        if (Mcb->Inode.i_blocks != 0)
+            return STATUS_NOT_SUPPORTED;
+        if (IsZoneInited(Mcb) &&
+            (FsRtlNumberOfRunsInLargeMcb(&Mcb->Extents) != 0 ||
+             FsRtlNumberOfRunsInLargeMcb(&Mcb->MetaExts) != 0))
+            return STATUS_NOT_SUPPORTED;
+        for (i = 0; i < sizeof(Mcb->Inode.i_block) / sizeof(Mcb->Inode.i_block[0]); i++) {
+            if (Mcb->Inode.i_block[i] != 0)
+                return STATUS_NOT_SUPPORTED;
+        }
+    }
+
+    if (IrpContext && !IrpContext->Handle) {
+        status = Ext2JournalStart(IrpContext, Vcb, 32);
+        if (!NT_SUCCESS(status))
+            return status;
+        OwnsTxn = IrpContext->Handle != NULL;
+    } else if (!IrpContext && EXT4_SB(&Vcb->sb)->s_journal) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     /*
      * Truncate-orphan (nlink>0): Linux order — persist the new i_size, then
@@ -1254,8 +1295,13 @@ Ext2TruncateFile(
         EXT4_SB(&Vcb->sb)->s_journal != NULL &&
         (loff_t)Size->QuadPart < Mcb->Inode.i_size) {
         Mcb->Inode.i_size = (loff_t)Size->QuadPart;
-        Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
-        Ext2OrphanAdd(IrpContext, Vcb, &Mcb->Inode);
+        if (!Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode)) {
+            status = STATUS_IO_DEVICE_ERROR;
+            goto stop_journal;
+        }
+        status = Ext2OrphanAdd(IrpContext, Vcb, &Mcb->Inode);
+        if (!NT_SUCCESS(status))
+            goto stop_journal;
         TruncateOrphan = TRUE;
     }
 
@@ -1283,14 +1329,22 @@ Ext2TruncateFile(
 
     if (TruncateOrphan) {
         if (NT_SUCCESS(status)) {
-            Ext2OrphanDel(IrpContext, Vcb, &Mcb->Inode);
-            Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+            status = Ext2OrphanDel(IrpContext, Vcb, &Mcb->Inode);
+            if (NT_SUCCESS(status) && !Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode))
+                status = STATUS_IO_DEVICE_ERROR;
         }
         /* on failure leave on orphan list for mount replay; i_size already target */
     }
 
+stop_journal:
+    /* A failed truncate may already have staged part of a nested cohort. */
+    if (!NT_SUCCESS(status) && IrpContext && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(status);
     if (OwnsTxn) {
-        Ext2JournalStop(IrpContext, Vcb);
+        NTSTATUS JournalStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (NT_SUCCESS(status))
+            status = JournalStatus;
     }
 
     return status;
@@ -1405,6 +1459,7 @@ Ext2SetRenameInfo(
     UNICODE_STRING          NewFullName = {0};
 
     NTSTATUS                Status;
+    NTSTATUS                LookupStatus;
 
     PIRP                    Irp;
     PIO_STACK_LOCATION      IrpSp;
@@ -1417,6 +1472,8 @@ Ext2SetRenameInfo(
     BOOLEAN                 ReplaceIfExists;
     BOOLEAN                 bMove = FALSE;
     BOOLEAN                 bTargetRemoved = FALSE;
+    BOOLEAN                 OwnsTxn = FALSE;
+    BOOLEAN                 Mutated = FALSE;
 
     BOOLEAN                 bFcbLockAcquired = FALSE;
 
@@ -1544,7 +1601,7 @@ Ext2SetRenameInfo(
     DEBUG(DL_RES, ("Ext2SetRenameInfo: rename %wZ to %wZ\\%wZ\n",
                    &Mcb->FullName, &TargetMcb->FullName, &FileName));
 
-    Status = Ext2LookupFile(
+    LookupStatus = Ext2LookupFile(
                  IrpContext,
                  Vcb,
                  &FileName,
@@ -1553,6 +1610,16 @@ Ext2SetRenameInfo(
                  0
              );
 
+    if (!NT_SUCCESS(LookupStatus) && LookupStatus != STATUS_NO_SUCH_FILE &&
+        LookupStatus != STATUS_OBJECT_NAME_NOT_FOUND) {
+        Status = LookupStatus;
+        goto errorout;
+    }
+    if (NT_SUCCESS(LookupStatus) && !ExistingMcb) {
+        Status = STATUS_FILE_CORRUPT_ERROR;
+        goto errorout;
+    }
+
     /* Allocate replacement names before deleting a replacement target. */
     if (!Ext2BuildName(&NewShortName, &FileName, NULL) ||
         !Ext2BuildName(&NewFullName, &FileName, &TargetMcb->FullName)) {
@@ -1560,7 +1627,20 @@ Ext2SetRenameInfo(
         goto errorout;
     }
 
-    if (NT_SUCCESS(Status) && ExistingMcb != Mcb) {
+    /* Open the rename transaction after the lookup and name allocations:
+     * from here on this request holds no resource it may wait for, so an
+     * admitted handle can always retire without deadlocking a force
+     * commit. (Replace-with-delete still narrows to one transaction.) */
+    if (!IrpContext->Handle && !IsVcbReadOnly(Vcb) &&
+        EXT4_SB(&Vcb->sb)->s_journal) {
+        BOOLEAN RenameOwnsTxn = FALSE;
+        Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &RenameOwnsTxn);
+        if (!NT_SUCCESS(Status))
+            goto errorout;
+        OwnsTxn = RenameOwnsTxn;
+    }
+
+    if (NT_SUCCESS(LookupStatus) && ExistingMcb != Mcb) {
 
         if (!ReplaceIfExists) {
 
@@ -1589,11 +1669,13 @@ Ext2SetRenameInfo(
                 goto errorout;
             }
 
+            Mutated = TRUE;
             bTargetRemoved = TRUE;
         }
     }
 
     /* remove directory entry of old name */
+    Mutated = TRUE;
     Status = Ext2RemoveEntry(IrpContext, Vcb, ParentDcb, Mcb);
     if (!NT_SUCCESS(Status)) {
         DEBUG(DL_REN, ("Ext2SetRenameInfo: Failed to remove entry %wZ with status %xh.\n",
@@ -1718,6 +1800,14 @@ Ext2SetRenameInfo(
 
 errorout:
 
+    if (!NT_SUCCESS(Status) && Mutated && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
+    if (OwnsTxn) {
+        NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (NT_SUCCESS(Status))
+            Status = StopStatus;
+    }
     if (NewShortName.Buffer) {
         DEC_MEM_COUNT(PS_MCB_NAME, NewShortName.Buffer,
                       NewShortName.MaximumLength);
@@ -1774,6 +1864,7 @@ Ext2SetLinkInfo(
     UNICODE_STRING          FileName;
 
     NTSTATUS                Status;
+    NTSTATUS                LookupStatus;
 
     PIRP                    Irp;
     PIO_STACK_LOCATION      IrpSp;
@@ -1783,6 +1874,8 @@ Ext2SetLinkInfo(
 
     BOOLEAN                 ReplaceIfExists;
     BOOLEAN                 bTargetRemoved = FALSE;
+    BOOLEAN                 OwnsTxn = FALSE;
+    BOOLEAN                 Mutated = FALSE;
 
     BOOLEAN                 bFcbLockAcquired = FALSE;
 
@@ -1903,9 +1996,28 @@ Ext2SetLinkInfo(
     DEBUG(DL_RES, ("Ext2SetLinkInfo: %wZ\\%wZ -> %wZ\n",
                    &TargetMcb->FullName, &FileName, &Mcb->FullName));
 
-    Status = Ext2LookupFile(IrpContext, Vcb, &FileName,
-                            TargetMcb, &ExistingMcb, 0);
-    if (NT_SUCCESS(Status) && ExistingMcb != Mcb) {
+    LookupStatus = Ext2LookupFile(IrpContext, Vcb, &FileName,
+                                  TargetMcb, &ExistingMcb, 0);
+    if (!NT_SUCCESS(LookupStatus) && LookupStatus != STATUS_NO_SUCH_FILE &&
+        LookupStatus != STATUS_OBJECT_NAME_NOT_FOUND) {
+        Status = LookupStatus;
+        goto errorout;
+    }
+    if (NT_SUCCESS(LookupStatus) && !ExistingMcb) {
+        Status = STATUS_FILE_CORRUPT_ERROR;
+        goto errorout;
+    }
+
+    if (!IrpContext->Handle && !IsVcbReadOnly(Vcb) &&
+        EXT4_SB(&Vcb->sb)->s_journal) {
+        BOOLEAN LinkOwnsTxn = FALSE;
+        Status = Ext2JournalNestedStart(IrpContext, Vcb, 32, &LinkOwnsTxn);
+        if (!NT_SUCCESS(Status))
+            goto errorout;
+        OwnsTxn = LinkOwnsTxn;
+    }
+
+    if (NT_SUCCESS(LookupStatus) && ExistingMcb != Mcb) {
 
         if (!ReplaceIfExists) {
 
@@ -1932,11 +2044,13 @@ Ext2SetLinkInfo(
 
                 goto errorout;
             }
+            Mutated = TRUE;
             bTargetRemoved = TRUE;
         }
     }
 
     /* add new entry for new target name */
+    Mutated = TRUE;
     Status = Ext2AddEntry(IrpContext, Vcb, TargetDcb, &Mcb->Inode, &FileName, NULL);
     if (!NT_SUCCESS(Status)) {
         DEBUG(DL_REN, ("Ext2SetLinkInfo: Failed to add entry for %wZ with status: %xh.\n",
@@ -1971,6 +2085,14 @@ Ext2SetLinkInfo(
 
 errorout:
 
+    if (!NT_SUCCESS(Status) && Mutated && IrpContext->Handle &&
+        !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
+    if (OwnsTxn) {
+        NTSTATUS StopStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (NT_SUCCESS(Status))
+            Status = StopStatus;
+    }
     if (bFcbLockAcquired) {
         ExReleaseResourceLite(&Vcb->FcbLock);
         bFcbLockAcquired = FALSE;
@@ -2037,6 +2159,11 @@ Ext2DeleteFile(
         return STATUS_SUCCESS;
     }
 
+    /* Deletion can remove the directory entry before reaching truncate.
+     * Reject indirect inodes before any of those mutations. */
+    if (!INODE_HAS_EXTENT(&Mcb->Inode))
+        return STATUS_NOT_SUPPORTED;
+
     if (!IsMcbSymLink(Mcb) && IsMcbDirectory(Mcb)) {
         if (!Ext2IsDirectoryEmpty(IrpContext, Vcb, Mcb)) {
             return STATUS_DIRECTORY_NOT_EMPTY;
@@ -2048,7 +2175,14 @@ Ext2DeleteFile(
      * updates, truncate-driven block frees, inode bitmap free,
      * group desc / superblock updates. Budget generous: ~32 blocks.
      */
-    OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 32);
+    if (IrpContext && !IrpContext->Handle) {
+        NTSTATUS JournalStatus = Ext2JournalStart(IrpContext, Vcb, 32);
+        if (!NT_SUCCESS(JournalStatus))
+            return JournalStatus;
+        OwnsTxn = IrpContext->Handle != NULL;
+    } else if (!IrpContext && EXT4_SB(&Vcb->sb)->s_journal) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     __try {
 
@@ -2125,7 +2259,9 @@ Ext2DeleteFile(
                 /* mark inode pending delete + add to orphan list so a
                    crash mid-truncate can be finished on next mount */
                 Mcb->Inode.i_nlink = 0;
-                Ext2OrphanAdd(IrpContext, Vcb, &Mcb->Inode);
+                Status = Ext2OrphanAdd(IrpContext, Vcb, &Mcb->Inode);
+                if (!NT_SUCCESS(Status))
+                    __leave;
 
                 /* for symlink, we should do differenctly  */
                 if (Mcb->Inode.i_size > EXT2_LINKLEN_IN_INODE) {
@@ -2136,7 +2272,9 @@ Ext2DeleteFile(
             } else {
 
                 Mcb->Inode.i_nlink = 0;
-                Ext2OrphanAdd(IrpContext, Vcb, &Mcb->Inode);
+                Status = Ext2OrphanAdd(IrpContext, Vcb, &Mcb->Inode);
+                if (!NT_SUCCESS(Status))
+                    __leave;
 
                 /* truncate file size */
                 Size.QuadPart = (LONGLONG)0;
@@ -2180,11 +2318,16 @@ Ext2DeleteFile(
             Mcb->Inode.i_nlink = 0;
             /* Splice off orphan list before stamping i_dtime — same field
                is reused as NEXT_ORPHAN while on chain. */
-            Ext2OrphanDel(IrpContext, Vcb, &Mcb->Inode);
+            Status = Ext2OrphanDel(IrpContext, Vcb, &Mcb->Inode);
+            if (!NT_SUCCESS(Status))
+                __leave;
             /* i_dtime is only the lower 32-bits because it is used as a relative time */
             { ULONG dummy; Ext2TimeToSecondsSince1970(&SysTime, &Mcb->Inode.i_dtime, &dummy); }
-            Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
-            Ext2FreeInode(IrpContext, Vcb, Mcb->Inode.i_ino, Ext2InodeType(Mcb));
+            if (!Ext2SaveDeletedInode(IrpContext, Vcb, &Mcb->Inode)) {
+                Status = STATUS_IO_DEVICE_ERROR;
+                __leave;
+            }
+            Status = Ext2FreeInode(IrpContext, Vcb, Mcb->Inode.i_ino, Ext2InodeType(Mcb));
         }
 
     } __finally {
@@ -2215,8 +2358,16 @@ Ext2DeleteFile(
 
         Ext2DerefMcb(Mcb);
 
-        if (OwnsTxn)
-            Ext2JournalStop(IrpContext, Vcb);
+        /* Directory removal, orphan updates and inode free share this handle.
+         * A later failure must not commit an earlier partial delete. */
+        if (!NT_SUCCESS(Status) && IrpContext && IrpContext->Handle &&
+            !((handle_t *)IrpContext->Handle)->h_err)
+            ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
+        if (OwnsTxn) {
+            NTSTATUS JournalStatus = Ext2JournalStop(IrpContext, Vcb);
+            if (NT_SUCCESS(Status))
+                Status = JournalStatus;
+        }
     }
 
     DEBUG(DL_INF, ( "Ext2DeleteFile: %wZ Succeed... EXT2SB->S_FREE_BLOCKS = %I64xh .\n",

@@ -285,8 +285,14 @@ Ext2ReadWriteBlockReleaseWorker (
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
     }
 
-    Ext2FreePool(pContext, EXT2_RWC_MAGIC);
-    DEC_MEM_COUNT(PS_RW_CONTEXT, pContext, sizeof(EXT2_RW_CONTEXT));
+    {
+        BOOLEAN HoldsRundown = pContext->HoldsRundown;
+        Ext2FreePool(pContext, EXT2_RWC_MAGIC);
+        DEC_MEM_COUNT(PS_RW_CONTEXT, pContext, sizeof(EXT2_RW_CONTEXT));
+        if (HoldsRundown) {
+            ExReleaseRundownProtection(&Ext2Global->ActiveIrpRundown);
+        }
+    }
 }
 
 /*
@@ -313,7 +319,8 @@ Ext2ReadWriteBlocks(
     NTSTATUS            Status = STATUS_SUCCESS;
     BOOLEAN             bMasterCompleted = FALSE;
     BOOLEAN             bBugCheck = FALSE;
-    BOOLEAN             bCanWait;
+    BOOLEAN             bCanWait = Ext2CanIWait();
+    BOOLEAN             ChunksSubmitted = FALSE;
 
     PIRP               *ChunkIrps = NULL;
     ULONG               MaxChunks = 0;
@@ -338,7 +345,6 @@ Ext2ReadWriteBlocks(
 
         INC_MEM_COUNT(PS_RW_CONTEXT, pContext, sizeof(EXT2_RW_CONTEXT));
         RtlZeroMemory(pContext, sizeof(EXT2_RW_CONTEXT));
-        bCanWait = Ext2CanIWait();
         pContext->Wait = bCanWait;
         pContext->MasterIrp = MasterIrp;
         pContext->Length = Length;
@@ -393,7 +399,13 @@ Ext2ReadWriteBlocks(
         }
 
         for (Extent = Chain; Extent != NULL; Extent = Extent->Next) {
-            MaxChunks += (Extent->Length + EXT2_RW_CHUNK_SIZE - 1) / EXT2_RW_CHUNK_SIZE;
+            ULONGLONG ExtentChunks = ((ULONGLONG)Extent->Length +
+                                      EXT2_RW_CHUNK_SIZE - 1) / EXT2_RW_CHUNK_SIZE;
+            if (ExtentChunks > MAXULONG - MaxChunks) {
+                Status = STATUS_INVALID_PARAMETER;
+                __leave;
+            }
+            MaxChunks += (ULONG)ExtentChunks;
         }
 
         if (MaxChunks == 0) {
@@ -431,7 +443,8 @@ Ext2ReadWriteBlocks(
 
                 PIRP    ChunkIrp;
                 ULONG   ChunkLen    = ExtentRemain;
-                ULONG   ChunkOffset = Extent->Offset + ExtentDone;
+                ULONGLONG ChunkOffset64 = (ULONGLONG)Extent->Offset + ExtentDone;
+                ULONG   ChunkOffset;
                 LONGLONG ChunkLba   = Extent->Lba    + ExtentDone;
 
                 if (ChunkLen > EXT2_RW_CHUNK_SIZE)
@@ -444,14 +457,15 @@ Ext2ReadWriteBlocks(
                  * error (bugcheck 0x12E, INVALID_MDL_RANGE), so turn it into a
                  * recoverable failure instead of crashing the box.
                  */
-                if ((ULONGLONG)ChunkOffset + ChunkLen > SrcBytes) {
+                if (ChunkOffset64 + ChunkLen > SrcBytes) {
                     DEBUG(DL_ERR, ( "Ext2ReadWriteBlocks: chunk [%u,+%u) exceeds "
                                     "source MDL of %u bytes.\n",
-                                    ChunkOffset, ChunkLen, SrcBytes));
+                                    Extent->Offset, ChunkLen, SrcBytes));
                     DbgBreak();
                     Status = STATUS_INVALID_PARAMETER;
                     __leave;
                 }
+                ChunkOffset = (ULONG)ChunkOffset64;
 
                 if (nChunks >= MaxChunks) {
                     Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -535,6 +549,15 @@ Ext2ReadWriteBlocks(
          * implicitly by the I/O Manager when we return from this function and
          * the caller completes the master).
          */
+        if (!bCanWait) {
+            /* Dispatch may return PENDING before the storage stack completes.
+             * Keep the driver and VCB alive through the final release worker. */
+            if (!ExAcquireRundownProtection(&Ext2Global->ActiveIrpRundown)) {
+                Status = STATUS_DELETE_PENDING;
+                __leave;
+            }
+            pContext->HoldsRundown = TRUE;
+        }
         pContext->Blocks = nChunks;
         MasterIrp->AssociatedIrp.IrpCount = nChunks;
         if (bCanWait) {
@@ -556,6 +579,7 @@ Ext2ReadWriteBlocks(
          * After this point the completion routines own the IRPs.
          */
         for (i = 0; i < nChunks; i++) {
+            ChunksSubmitted = TRUE;
             Status = IoCallDriver(Vcb->TargetDeviceObject, ChunkIrps[i]);
             ChunkIrps[i] = NULL;   /* owned by completion routine now */
         }
@@ -605,7 +629,7 @@ Ext2ReadWriteBlocks(
                      * an error (SrcMdl NULL, chunk range over bounds, etc.)
                      * and overwriting it with the IRP's preset SUCCESS would
                      * swallow the error, returning "success" with no I/O. */
-                    if (nChunks > 0) {
+                    if (ChunksSubmitted) {
                         Status = MasterIrp->IoStatus.Status;
                     }
                 }
@@ -622,8 +646,12 @@ Ext2ReadWriteBlocks(
                     IrpContext->Irp = NULL;
                     Status = STATUS_PENDING;
                 } else if (pContext) {
+                    BOOLEAN HoldsRundown = pContext->HoldsRundown;
                     Ext2FreePool(pContext, EXT2_RWC_MAGIC);
                     DEC_MEM_COUNT(PS_RW_CONTEXT, pContext, sizeof(EXT2_RW_CONTEXT));
+                    if (HoldsRundown) {
+                        ExReleaseRundownProtection(&Ext2Global->ActiveIrpRundown);
+                    }
                 }
             }
         }
@@ -949,8 +977,8 @@ Ext2DiskIoControl (
  * barrier after the journal commit block reaches the device, so the
  * disk cannot reorder the commit record behind the blocks it covers
  * (the equivalent of the REQ_PREFLUSH|REQ_FUA commit write in Linux
- * jbd2).  STATUS_INVALID_DEVICE_REQUEST means the stack has no cache
- * to flush and is treated as success.
+ * jbd2). An unsupported flush does not prove absence of a volatile cache;
+ * return the failure instead of claiming that the barrier is durable.
  */
 NTSTATUS
 Ext2DiskFlushBuffers(PEXT2_VCB Vcb)
@@ -981,7 +1009,8 @@ Ext2DiskFlushBuffers(PEXT2_VCB Vcb)
         Status = IoStatus.Status;
     }
 
-    if (Status == STATUS_INVALID_DEVICE_REQUEST) {
+    if (Status == STATUS_INVALID_DEVICE_REQUEST ||
+        Status == STATUS_NOT_SUPPORTED) {
         Status = STATUS_SUCCESS;
     }
 
@@ -1028,7 +1057,7 @@ Ext2DiskShutDown(PEXT2_VCB Vcb)
             }
         }
     } else  {
-        Status = IoStatus.Status;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
     }
 
     return Status;

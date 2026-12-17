@@ -164,7 +164,7 @@ CTL_CODE(FILE_DEVICE_UNKNOWN, 2048, METHOD_NEITHER, FILE_WRITE_ACCESS)
 typedef IO_STACK_LOCATION EXTENDED_IO_STACK_LOCATION, *PEXTENDED_IO_STACK_LOCATION;
 #endif
 
-#define IsFlagOn(a,b) ((BOOLEAN)(FlagOn(a,b) == b))
+#define IsFlagOn(a,b) ((BOOLEAN)(FlagOn(a,b) == (b)))
 #ifndef FlagOn
 #define FlagOn(_F,_SF)        ((_F) & (_SF))
 #endif
@@ -481,6 +481,7 @@ typedef VOID (*EXT2_REAPER_RELEASE)(PVOID);
 
 typedef struct _EXT2_REAPER {
         PETHREAD                Thread;
+        HANDLE                  ThreadHandle;   /* kernel handle, kept for join in Ext2StopReaper */
         KEVENT                  Engine;
         KEVENT                  Wait;
         EXT2_REAPER_RELEASE     Free;
@@ -522,6 +523,10 @@ typedef struct _EXT2_GLOBAL {
 
     /* List of mounted volumes */
     LIST_ENTRY                  VcbList;
+
+    /* Wait for dispatchers, then queued workers, before VCB teardown. */
+    EX_RUNDOWN_REF              ActiveIrpRundown;
+    EX_RUNDOWN_REF              QueuedIrpRundown;
 
     /* Cleaning thread related: resource cleaner */
     EXT2_REAPER                 FcbReaper;
@@ -638,6 +643,9 @@ typedef struct _EXT2_ORDERED_DIRTY_RANGE {
     LONGLONG    Start;
     LONGLONG    End;
 } EXT2_ORDERED_DIRTY_RANGE, *PEXT2_ORDERED_DIRTY_RANGE;
+
+/* Buckets for external xattr block copy-on-write serialization. */
+#define EXT2_XATTR_BLOCK_LOCK_COUNT     64
 
 //
 // EXT2_VCB Volume Control Block
@@ -789,6 +797,9 @@ typedef struct _EXT2_VCB {
     struct super_block          sb;
     struct ext3_sb_info         sbi;
 
+    /* Protects journal pointer acquisition and users, not the VCB itself. */
+    EX_RUNDOWN_REF              JournalRundown;
+
     /* Deferred journal commit FIFO.  Closed handles merge into the tail when
      * possible; kjournald commits the head without blocking the caller. */
     void                        *PendingJournalHandle;
@@ -824,6 +835,14 @@ typedef struct _EXT2_VCB {
      * Ext2JournalForceCommit after JournalCommittedSeq advances so fsync
      * reports commit failures instead of swallowing them. */
     volatile LONG               JournalCommitError;
+    /* Fatal abort latch, never reset by a later successful commit. */
+    volatile LONG               JournalFatalError;
+
+    /* Leak marker: Ext2TearDownJournal's bounded JournalRundown wait timed
+     * out (or self-waited), so the journal_t allocation was deliberately
+     * leaked instead of destroyed under live users.  JournalCommitError
+     * records -EIO and NEEDS_RECOVERY stays set. */
+    volatile LONG               JournalTeardownLeaked;
 
     /* Concurrent Ext2JournalForceCommit waiters.  The 15ms fsync batch
      * delay runs only when more than one forcer is present. */
@@ -834,6 +853,15 @@ typedef struct _EXT2_VCB {
     ULONG                       max_data_blocks;
     loff_t                      max_bitmap_bytes;
     loff_t                      max_bytes;
+
+    /* External xattr block copy-on-write serialization.  Hash-indexed
+     * passive mutexes (the COW critical section spans Cc reads and journal
+     * snapshot copies).  Acquire at most one at a time, under the owning
+     * FCB's MainResource; only bitmap alloc/free, buffer and journal locks
+     * may nest below.  Lazy-initialized on first use; mutexes need no
+     * teardown. */
+    struct mutex                XattrBlockLocks[EXT2_XATTR_BLOCK_LOCK_COUNT];
+    volatile LONG               XattrBlockLocksReady;
 } EXT2_VCB, *PEXT2_VCB;
 
 //
@@ -865,7 +893,8 @@ typedef struct _EXT2_VCB {
 #define IsVcbInited(Vcb)   (IsFlagOn((Vcb)->Flags, VCB_INITIALIZED))
 #define IsMounted(Vcb)     (IsFlagOn((Vcb)->Flags, VCB_MOUNTED))
 #define IsDispending(Vcb)  (IsFlagOn((Vcb)->Flags, VCB_DISMOUNT_PENDING))
-#define IsVcbReadOnly(Vcb) (IsFlagOn((Vcb)->Flags, VCB_READ_ONLY) ||    \
+#define IsVcbReadOnly(Vcb) (InterlockedCompareExchange(&(Vcb)->JournalFatalError, 0, 0) != 0 || \
+                            IsFlagOn((Vcb)->Flags, VCB_READ_ONLY) ||    \
                             IsFlagOn((Vcb)->Flags, VCB_RO_COMPAT_READ_ONLY) ||    \
                             IsFlagOn((Vcb)->Flags, VCB_WRITE_PROTECTED))
 
@@ -1781,6 +1810,24 @@ static inline ext3_fsblk_t ext3_blocks_count(struct ext3_super_block *es)
            le32_to_cpu(es->s_blocks_count);
 }
 
+/* Number of filesystem blocks belonging to Group, excluding block numbers
+ * before first_data_block.  A malformed/out-of-range group has no blocks. */
+static inline ULONG
+Ext2GroupBlockCount(ULONGLONG TotalBlocks, ULONG FirstDataBlock,
+                    ULONG BlocksPerGroup, ULONG Group, ULONG GroupCount)
+{
+    ULONGLONG First;
+    ULONGLONG Remaining;
+
+    if (!BlocksPerGroup || Group >= GroupCount)
+        return 0;
+    First = (ULONGLONG)FirstDataBlock + (ULONGLONG)Group * BlocksPerGroup;
+    if (First >= TotalBlocks)
+        return 0;
+    Remaining = TotalBlocks - First;
+    return Remaining < BlocksPerGroup ? (ULONG)Remaining : BlocksPerGroup;
+}
+
 static inline ext3_fsblk_t ext3_r_blocks_count(struct ext3_super_block *es)
 {
     return ((ext3_fsblk_t)le32_to_cpu(es->s_r_blocks_count_hi) << 32) |
@@ -1875,9 +1922,8 @@ Ext2LoadSuper(
  * on IrpContext->Handle if a journal is present. Stop commits and
  * clears the handle. Both are safe no-ops when no journal exists.
  *
- * NestedStart returns TRUE if a new transaction was opened by this call
- * (so the caller must Stop it). FALSE means a transaction was already
- * active on the IrpContext (caller must NOT Stop).
+ * NestedStart returns admission status and sets ownership only when this
+ * call opened a transaction (so the caller must Stop it).
  */
 NTSTATUS
 Ext2JournalStart(
@@ -1892,11 +1938,12 @@ Ext2JournalStop(
     IN PEXT2_VCB            Vcb
 );
 
-BOOLEAN
+NTSTATUS
 Ext2JournalNestedStart(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN PEXT2_VCB            Vcb,
-    IN ULONG                Blocks
+    IN ULONG                Blocks,
+    OUT PBOOLEAN            OwnsTxn
 );
 
 NTSTATUS
@@ -2004,6 +2051,12 @@ Ext2LoadInode (
 );
 
 BOOLEAN
+Ext2LoadInodeForOrphanScan (
+    IN PEXT2_VCB Vcb,
+    IN struct inode *Inode
+);
+
+BOOLEAN
 Ext2LoadInodeCached (
     IN PEXT2_VCB Vcb,
     IN struct inode *Inode
@@ -2044,6 +2097,13 @@ Ext2ClearInode (
 
 BOOLEAN
 Ext2SaveInode (
+    IN PEXT2_IRP_CONTEXT IrpContext,
+    IN PEXT2_VCB Vcb,
+    IN struct inode *Inode
+);
+
+BOOLEAN
+Ext2SaveDeletedInode (
     IN PEXT2_IRP_CONTEXT IrpContext,
     IN PEXT2_VCB Vcb,
     IN struct inode *Inode
@@ -2144,6 +2204,18 @@ Ext2FreeBlock(
     IN PEXT2_VCB            Vcb,
     IN ULONG                Block,
     IN ULONG                Number
+);
+
+/* Frees blocks and records journal revokes only when the blocks could
+ * carry journaled metadata images (Revoke == TRUE). Plain data blocks
+ * (Revoke == FALSE) rely on pending-free exclusion alone. */
+NTSTATUS
+Ext2FreeBlockEx(
+    IN PEXT2_IRP_CONTEXT    IrpContext,
+    IN PEXT2_VCB            Vcb,
+    IN ULONG                Block,
+    IN ULONG                Number,
+    IN BOOLEAN              Revoke
 );
 
 
@@ -2784,6 +2856,19 @@ Ext2StopKjournald(PEXT2_VCB Vcb);
 NTSTATUS
 Ext2JournalForceCommit(PEXT2_VCB Vcb);
 
+/* Single teardown owner; no filesystem resources or journal references held. */
+VOID
+Ext2JournalRundown(PEXT2_VCB Vcb);
+
+/* Attempts to close journal admission, reject self-wait and poll for rundown.
+ * Despite the name, checkpoint-mutex acquisition and the final rundown wait
+ * may block without a timeout. On FALSE, retain the journal and its VCB. */
+BOOLEAN
+Ext2JournalRundownBounded(PEXT2_VCB Vcb, ULONG TimeoutSeconds);
+
+/* Polling budget only; it does not bound every wait in the rundown path. */
+#define EXT2_JOURNAL_RUNDOWN_TIMEOUT_SECONDS 30
+
 
 PEXT2_IRP_CONTEXT
 Ext2AllocateIrpContext (IN PDEVICE_OBJECT   DeviceObject,
@@ -3072,7 +3157,7 @@ Ext2InitializeVcb(
 VOID
 Ext2TearDownStream (IN PEXT2_VCB Vcb);
 
-VOID
+BOOLEAN
 Ext2DestroyVcb (IN PEXT2_VCB Vcb);
 
 NTSTATUS
@@ -3306,6 +3391,7 @@ typedef struct _EXT2_RW_CONTEXT {
     /* Invalidate decoded inodes after a raw volume write completes. */
     PEXT2_VCB           RawVolumeWriteVcb;
     BOOLEAN             RawVolumeWriteSubmitted;
+    BOOLEAN             HoldsRundown;
 
 } EXT2_RW_CONTEXT, *PEXT2_RW_CONTEXT;
 

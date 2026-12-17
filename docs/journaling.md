@@ -1,5 +1,39 @@
 # JBD2 / Journaling — Detailed Reference
 
+> **Safety status:** This document contains historical behavior descriptions.
+> The current worktree has unresolved volume-flush durability, journal/VCB
+> teardown rundown, force-commit lock ordering and large-truncate limitations.
+> In particular, do not treat the Cache Manager contexts below as proven safe.
+> Host simulations do not validate kernel crash recovery or lock scheduling.
+>
+> `Ext2FlushVcb` currently fails with `STATUS_NOT_SUPPORTED` unless an earlier
+> journal error is present. Consequently volume flush, lock, dismount,
+> query-remove and read-only transitions that require it may fail. This is a
+> temporary containment measure, not a durable flush implementation. Several
+> cleanup and teardown callers still need a complete per-VCB rundown protocol.
+> Journaled file flushes that hold the file `MainResource` also fail with
+> `STATUS_NOT_SUPPORTED` to avoid a force-commit lock inversion.
+> Runtime changes to global or mounted-volume read-only policy are rejected
+> until write admission and durable flush are coordinated. Initial mount policy
+> remains separately applied before journal recovery.
+> Indirect allocated truncation, indirect delete/overwrite, all xattr updates,
+> and create/open requests with an EA buffer are also restricted. The current
+> indirect orphan replay guard can prevent mounting a volume needing recovery.
+>
+> Partial rundown protection exists (`Vcb->JournalRundown` is held by handle
+> starts, force-commit waiters, abort-status checks, pending-free masking and
+> temporary metadata staging). Teardown stops kjournald and attempts to close
+> admission and drain these users before destroying the journal. If rundown
+> times out or detects a self-wait, the VCB, stream and journal are retained
+> rather than freeing storage which a late user may still access. This is
+> containment, not a complete VCB/Cache Manager lifetime protocol: worker
+> joins and checkpoint mutex acquisition can block before the bounded poll,
+> and a race before `ExWaitForRundownProtectionRelease` may also block it.
+> Clean teardown currently cannot reliably persist the NEEDS_RECOVERY clear
+> after rundown is complete. Do not infer that recovery or teardown is safe
+> without runtime validation. `bh_submit_read` fails when the buffer is locked
+> or not uptodate.
+
 ## kjournald (async commit)
 
 - `ext4/ext4_jbd2.c`: `Ext2KjournaldThread`, `Ext2StartKjournald`, `Ext2StopKjournald`, `Ext2JournalForceCommit`
@@ -10,6 +44,10 @@
   - **Safety-net timeout** — `EXT2_COMMIT_INTERVAL_SECONDS = 10` on the kjournald wait.
 - Commit path: `ext4_journal_stop` merges the handle into a VCB-level pending FIFO (`PendingJournalHandle` / `PendingJournalTail`) under `j_checkpoint_mutex`. Handles are batched (deduplicated buffers, merged revokes). Overflow (tail full) queues a new FIFO entry and wakes kjournald immediately.
 - Pending handle limits: `MAX_HANDLE_BUFFERS=256` / `MAX_HANDLE_REVOKES=256`.
+  Oversized overlapping cohorts fail rather than being split atomically.
+  Metadata blocks, including journaled non-regular file contents, require
+  revokes; freeing more than 256 metadata blocks in one transaction can still
+  abort the journal. Indirect truncation remains guarded.
 - Double-stop guard: if the same `eh` is already on the pending FIFO, stop is a no-op (avoids double-free).
 - Abort semantics: `__ext4_journal_start_sb` refuses new handles on an aborted journal (`-EIO` → `Ext2JournalStart` maps to `STATUS_UNEXPECTED_IO_ERROR`). A fatal commit failure (`-EIO`, `-EINVAL` tag geometry, `-ENOSPC` txn does not fit, or an aborted journal) drops the handle, calls `jbd2_journal_abort`, and `Ext2JournalAbortVolume` sets `VCB_READ_ONLY` via `InterlockedOr` (write dispatch / create / fast IO gate on `IsVcbReadOnly`) — no unbounded FIFO growth, no retry spam, buffers still reach disk non-atomically (fsck territory, like Linux after abort). Only `-ENOMEM` (getblk) requeues; `CcFlushCache` failure on the ordered-data flush also requeues (never emit the commit record first). `Ext2JournalStop` maps `-EIO`/`-ENOSPC`/`-EINVAL`/`-ENOMEM` to NTSTATUS. `Ext2JournalAbortStatus(Vcb)` is the fsync-truth helper: the volume/bulk flush RO gates and `Ext2JournalForceCommit` return the recorded abort error instead of `STATUS_SUCCESS`, so `FlushFileBuffers` never claims durability on an aborted journal. `Ext2JournalAborted(Vcb)` gates the flush-before-purge sites (cleanup last-close, `Ext2PurgeFile`, no-buffering open): dirty file data is still flushed on an aborted volume before the purge discards it — data blocks do not need the journal (Linux keeps data writeback after `errors=remount-ro`); mount-time read-only volumes keep skipping (no dirty cache can exist there).
 - kjournald after abort: drains and drops every remaining queued handle (fast-fail path in `Ext2CommitPendingJournalHandle`) instead of re-arming the batch timer.
@@ -31,7 +69,8 @@
 
 ## CcFlushCache locations
 
-- `CcFlushCache(&Vcb->SectionObject, NULL, 0, ...)` is called ONLY in safe contexts (no `MainResource` contention):
+- Existing call sites include the following. Their lock ordering and volume
+  lifetime are not yet proven safe; this list is not a barrier guarantee:
   - `shutdown.c` — after `Ext2FlushVolume` at shutdown
   - `fsctl.c` — after `Ext2FlushVolume` at FSCTL_LOCK_VOLUME
   - `fsctl.c` — after `Ext2FlushVolume` at dismount
@@ -72,9 +111,9 @@ if (OwnsTxn) Ext2JournalStop(IrpContext, Vcb);
 - `Ext2DirtyMetadata(IrpContext, Vcb, bh)` is the chokepoint inside `Ext2Save{Group,Inode,Block,Buffer}` etc. — routes through journal when `Handle != NULL`.
 - Per-handle limits: `MAX_HANDLE_BUFFERS=256`, `MAX_HANDLE_REVOKES=256`. Watch dmesg for `"Ext4Fsd: handle buffer overflow"` / `"handle revoke overflow"`.
 - Block frees emit revoke records via `Ext2JournalRevokeBlock` (called in `Ext2FreeBlock`).
-- Orphan list: `Ext2OrphanAdd/Del` on delete (`nlink==0`) and on standalone truncate when `nlink>0` and size shrinks (`Ext2TruncateFile`). Mount-time `Ext2ProcessOrphanList` finishes both: delete orphans truncate-to-0 + free inode; truncate orphans free blocks past `i_size` and keep the inode. NEXT_ORPHAN aliased on `i_dtime`. In-memory `inode->i_orphan` membership bit makes Add O(1) idempotent (no chain cycles possible); cleared on Del and set on replay load — head==self remains the crash-restart guard.
+- Orphan list: `Ext2OrphanAdd/Del` on delete (`nlink==0`) and on standalone truncate when `nlink>0` and size shrinks (`Ext2TruncateFile`). Mount-time `Ext2ProcessOrphanList` handles both types. NEXT_ORPHAN aliases `i_dtime`. Runtime operations now synchronize inode saves and update live MCB copies; the previously reproduced out-of-order removal passes a host regression (`tests/run_orphan_chain_regression.ps1`). Lock ordering, transaction failures and crash consistency still require kernel and fault-injection validation; do not rely on simulated tests alone for valuable data.
 - Failed delete truncate keeps the inode on the orphan list (does not FreeInode).
-- Descriptor packing: tags per descriptor capped by `(blocksize - header - csum-tail - first-tag UUID) / journal_tag_bytes` (`csum-tail` only for csum v2/v3; 16-byte first-tag UUID for every non-csum3 journal). Multi-descriptor commits use interleaved `[desc][data...]` layout for recovery.
+- Descriptor packing: tags per descriptor capped by `(blocksize - header - csum-tail - first-tag UUID) / journal_tag_bytes` (`csum-tail` only for csum v2/v3; the first tag of every descriptor includes a 16-byte UUID, including csum3). Multi-descriptor commits use interleaved `[desc][data...]` layout for recovery. Dirty csum3 journals previously written in this driver's nonstandard format may not be recoverable by the corrected reader.
 - Journal checksums (csum v2/v3): `journal_commit_sync` writes `journal_block_tag3_t` on csum3, crc32c tag checksums (`uuid+seq+block`), descriptor/revoke tail checksums, and commit-block checksum. `jbd2_journal_has_csum_v2or3` follows the on-disk feature bits (not `j_chksum_driver`, which is never allocated). Recovery already verifies these.
 - `JBD2_FLAG_ESCAPE`: if a journaled metadata copy starts with `JBD2_MAGIC_NUMBER`, the copy is zeroed at that word and the tag is marked ESCAPE so recovery does not treat it as a descriptor.
 - Fatal `journal_commit_sync` failure (`-EIO`, `-EINVAL`, `-ENOSPC`, aborted) drops the pending handle and aborts the volume read-only; only `-ENOMEM` (getblk) requeues. After a durable commit record, **never** roll back `j_head`/`j_free`/`tid` — abort the journal instead so the recovery log cannot be overwritten.

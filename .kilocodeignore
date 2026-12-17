@@ -1,0 +1,92 @@
+# Ext4Fsd — do not index for Kilo / Kilocode
+# Workspace root: repo root (C:\dev\Ext4Fsd)
+
+# --- VCS / tooling ---
+.git/**
+.kilo/worktrees/**
+.agents/**
+.claude/**
+
+# --- IDE ---
+.vs/**
+.idea/**
+.vscode/**
+**/*.user
+**/*.suo
+**/*.sdf
+**/*.opensdf
+**/*.VC.db
+**/*.VC.opendb
+
+# --- MSVC / WDK build trees (any depth) ---
+**/Debug/**
+**/Release/**
+**/x64/**
+**/x86/**
+**/Win32/**
+**/arm/**
+**/arm64/**
+**/obj/**
+**/bin/**
+**/ipch/**
+**/_UpgradeReport_Files/**
+**/cab/**
+
+# --- Binary / intermediate artifacts ---
+**/*.sys
+**/*.exe
+**/*.dll
+**/*.lib
+**/*.obj
+**/*.o
+**/*.pdb
+**/*.idb
+**/*.ilk
+**/*.exp
+**/*.iobj
+**/*.ipdb
+**/*.res
+**/*.aps
+**/*.pch
+**/*.sbr
+**/*.bsc
+**/*.map
+**/*.tlog
+**/*.lastbuildstate
+**/*.recipe
+**/*.log
+**/*.tmp
+**/*.temp
+**/*.cache
+**/*.vsidx
+
+# --- Installer / packaging ---
+**/Ext2Fsd-setup.exe
+Setup/**/*.cab
+Setup/**/*.msi
+Setup/**/*.zip
+
+# --- Junk that accumulates at repo root (see agent_docs/conventions.md) ---
+UpgradeLog.htm
+**/UpgradeLog.htm
+t.obj
+test_std.obj
+devenv_*.log
+
+# --- Large / non-source assets (MFC manager UI) ---
+**/*.bmp
+**/*.ico
+**/*.cur
+**/*.png
+**/*.jpg
+**/*.jpeg
+**/*.gif
+**/*.pdf
+
+# --- Generated / minified web-ish noise (if any) ---
+**/*.min.js
+**/*.bundle.*
+**/*.map
+**/dist/**
+**/node_modules/**
+**/out/**

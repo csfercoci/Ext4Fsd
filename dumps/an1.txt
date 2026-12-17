@@ -1,0 +1,76 @@
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.000 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.015 seconds
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 14
+
+Microsoft (R) Windows Debugger Version 10.0.28000.1839 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+
+Loading Dump File [C:\dev\Ext4Fsd\dumps\090426-16937-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+WARNING: TriageDumpDataExtArray.HeaderSize is 0
+WARNING: Failed to read dump data exension data
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\dev\Ext4Fsd\dumps\bin
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols
+OK                                             C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Symbol search path is: srv*C:\dev\Ext4Fsd\dumps\sym*https://msdl.microsoft.com/download/symbols;C:\dev\Ext4Fsd\Ext4Fsd\Debug\x64
+Executable search path is: C:\dev\Ext4Fsd\dumps\bin
+Windows 10 Kernel Version 26100 MP (16 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Kernel base = 0xfffff801`cf400000 PsLoadedModuleList = 0xfffff801`d02f53d0
+Debug session time: Thu Sep  3 14:27:45.515 2026 (UTC + 2:00)
+System Uptime: 0 days 0:04:14.509
+Loading Kernel Symbols
+...............................................................
+................................................................
+................................................................
+................................................................
+.......................
+Loading User Symbols
+
+Loading unloaded module list
+..............................
+For analysis of this file, run !analyze -v
+1: kd> kd: Reading initial command '.reload /f; !analyze -v; q'
+Loading Kernel Symbols
+..Unable to load image kdcom.dll, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for kdcom.dll
+..
+
+Press ctrl-c (cdb, kd, ntsd) or ctrl-break (windbg) to abort symbol loads that take too long.
+Run !sym noisy before .reload to track down problems loading symbols.
+
+.........Unable to load image clipsp.sys, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for clipsp.sys
+................Unable to load image lxss.sys, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for lxss.sys
+.Unable to load image LXCORE.SYS, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for LXCORE.SYS
+............Unable to load image AmdMicroPEP.sys, Win32 error 0n2
+*** WARNING: Unable to verify timestamp for AmdMicroPEP.sys
+..kd: Could not write to pipe, 1450

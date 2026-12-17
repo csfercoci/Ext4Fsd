@@ -36,16 +36,20 @@ static inline void rwlock_init(rwlock_t *lock) {
     ExInitializeResourceLite(lock);
 }
 static inline void read_lock(rwlock_t *lock) {
+    KeEnterCriticalRegion();
     ExAcquireResourceSharedLite(lock, TRUE);
 }
 static inline void read_unlock(rwlock_t *lock) {
     ExReleaseResourceLite(lock);
+    KeLeaveCriticalRegion();
 }
 static inline void write_lock(rwlock_t *lock) {
+    KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(lock, TRUE);
 }
 static inline void write_unlock(rwlock_t *lock) {
     ExReleaseResourceLite(lock);
+    KeLeaveCriticalRegion();
 }
 static inline void rwlock_destroy(rwlock_t *lock) {
     ExDeleteResourceLite(lock);

@@ -29,6 +29,7 @@ struct recovery_info
 {
 	tid_t		start_transaction;
 	tid_t		end_transaction;
+	int		end_transaction_set;
 
 	int		nr_replays;
 	int		nr_revokes;
@@ -73,9 +74,10 @@ static int do_readahead(journal_t *journal, unsigned int start)
 	struct buffer_head * bufs[MAXBUF];
 
 	/* Do up to 128K of readahead */
-	max = start + (128 * 1024 / journal->j_blocksize);
-	if (max > journal->j_maxlen)
-		max = journal->j_maxlen;
+	max = 128 * 1024 / journal->j_blocksize;
+	if (max > journal->j_maxlen - start)
+		max = journal->j_maxlen - start;
+	max += start;
 
 	/* Do the readahead itself.  We'll submit MAXBUF buffer_heads at
 	 * a time to the block device IO layer. */
@@ -196,35 +198,32 @@ static int jbd2_descriptor_block_csum_verify(journal_t *j, void *buf)
 
 static int count_tags(journal_t *journal, struct buffer_head *bh)
 {
-	char *			tagp;
 	journal_block_tag_t *	tag;
 	int			nr = 0, size = journal->j_blocksize;
 	int			tag_bytes = journal_tag_bytes(journal);
+	int			offset = sizeof(journal_header_t);
+	unsigned int		flags;
 
 	if (jbd2_journal_has_csum_v2or3(journal))
 		size -= sizeof(struct jbd2_journal_block_tail);
 
-	tagp = &bh->b_data[sizeof(journal_header_t)];
-
-	while ((tagp - bh->b_data + tag_bytes) <= size) {
-		tag = (journal_block_tag_t *) tagp;
-
+	while (offset <= size && tag_bytes <= size - offset) {
+		tag = (journal_block_tag_t *)(bh->b_data + offset);
+		if (jbd2_has_feature_csum3(journal))
+			flags = be32_to_cpu(((journal_block_tag3_t *)tag)->t_flags);
+		else
+			flags = be16_to_cpu(tag->t_flags);
 		nr++;
-		tagp += tag_bytes;
-		if (jbd2_has_feature_csum3(journal)) {
-			__u32 flags3 = be32_to_cpu(((journal_block_tag3_t *)tag)->t_flags);
-
-			if (flags3 & JBD2_FLAG_LAST_TAG)
-				break;
-		} else {
-			if (!(tag->t_flags & cpu_to_be16(JBD2_FLAG_SAME_UUID)))
-				tagp += 16;
-			if (tag->t_flags & cpu_to_be16(JBD2_FLAG_LAST_TAG))
-				break;
+		offset += tag_bytes;
+		if (!(flags & JBD2_FLAG_SAME_UUID)) {
+			if (size - offset < 16)
+				return -EFSCORRUPTED;
+			offset += 16;
 		}
+		if (flags & JBD2_FLAG_LAST_TAG)
+			return nr;
 	}
-
-	return nr;
+	return -EFSCORRUPTED;
 }
 
 /* Make sure we wrap around the log correctly! */
@@ -270,6 +269,8 @@ int jbd2_journal_recover(journal_t *journal)
 	}
 
 	err = do_one_pass(journal, &info, PASS_SCAN);
+	if (!err && journal->j_failed_commit_set)
+		err = -EFSCORRUPTED;
 	if (!err)
 		err = do_one_pass(journal, &info, PASS_REVOKE);
 	if (!err)
@@ -281,20 +282,14 @@ int jbd2_journal_recover(journal_t *journal)
 	jbd_debug(1, "JBD2: Replayed %d and revoked %d/%d blocks\n",
 		  info.nr_replays, info.nr_revoke_hits, info.nr_revokes);
 
-	/* Restart the log at the next transaction ID, thus invalidating
-	 * any existing commit records in the log. */
-	journal->j_transaction_sequence = ++info.end_transaction;
-
 	jbd2_journal_clear_revoke(journal);
+	/* sync_blockdev includes cache writeback and the device durability
+	 * barrier. Never invalidate the recovery log before it succeeds. */
 	err2 = sync_blockdev(journal->j_fs_dev);
 	if (!err)
 		err = err2;
-	/* Make sure all replayed data is on permanent storage */
-	if (journal->j_flags & JBD2_BARRIER) {
-		err2 = sync_blockdev(journal->j_fs_dev);
-		if (!err)
-			err = err2;
-	}
+	if (!err)
+		journal->j_transaction_sequence = info.end_transaction + 1;
 	return err;
 }
 
@@ -325,7 +320,9 @@ int jbd2_journal_skip_recovery(journal_t *journal)
 
 	if (err) {
 		printk(KERN_ERR "JBD2: error %d scanning journal\n", err);
-		++journal->j_transaction_sequence;
+		return err;
+	} else if (journal->j_failed_commit_set) {
+		return -EFSCORRUPTED;
 	} else {
 #ifdef CONFIG_JBD2_DEBUG
 		int dropped = info.end_transaction - 
@@ -385,13 +382,13 @@ u32 crc32_be(u32 crc, unsigned char const *p, size_t len)
  * descriptor block.
  */
 static int calc_chksums(journal_t *journal, struct buffer_head *bh,
-			unsigned long *next_log_block, __u32 *crc32_sum)
+			unsigned long *next_log_block, __u32 *crc32_sum,
+			int num_blks)
 {
-	int i, num_blks, err;
+	int i, err;
 	unsigned long io_block;
 	struct buffer_head *obh;
 
-	num_blks = count_tags(journal, bh);
 	/* Calculate checksum of the descriptor block. */
 	*crc32_sum = crc32_be(*crc32_sum, (void *)bh->b_data, bh->b_size);
 
@@ -402,7 +399,7 @@ static int calc_chksums(journal_t *journal, struct buffer_head *bh,
 		if (err) {
 			printk(KERN_ERR "JBD2: IO error %d recovering block "
 				"%lu in log\n", err, io_block);
-			return 1;
+			return err;
 		} else {
 			*crc32_sum = crc32_be(*crc32_sum, (void *)obh->b_data,
 				     obh->b_size);
@@ -455,6 +452,7 @@ static int do_one_pass(journal_t *journal,
 {
 	unsigned int		first_commit_ID, next_commit_ID;
 	unsigned long		next_log_block;
+	unsigned long		remaining;
 	int			err, success = 0;
 	journal_superblock_t *	sb;
 	journal_header_t *	tmp;
@@ -475,6 +473,14 @@ static int do_one_pass(journal_t *journal,
 	sb = journal->j_superblock;
 	next_commit_ID = be32_to_cpu(sb->s_sequence);
 	next_log_block = be32_to_cpu(sb->s_start);
+	if (!journal->j_first || journal->j_first >= journal->j_last ||
+	    journal->j_last > journal->j_maxlen ||
+	    next_log_block < journal->j_first ||
+	    next_log_block >= journal->j_last) {
+		printk(KERN_ERR "JBD2: invalid recovery log geometry\n");
+		return -EFSCORRUPTED;
+	}
+	remaining = journal->j_last - journal->j_first;
 
 	first_commit_ID = next_commit_ID;
 	if (pass == PASS_SCAN)
@@ -495,16 +501,18 @@ static int do_one_pass(journal_t *journal,
 		journal_block_tag_t *	tag;
 		struct buffer_head *	obh;
 		struct buffer_head *	nbh;
+		int			nr_tags;
 
 		cond_resched();
 
-		/* If we already know where to stop the log traversal,
-		 * check right now that we haven't gone past the end of
-		 * the log. */
-
-		if (pass != PASS_SCAN)
-			if (tid_geq(next_commit_ID, info->end_transaction))
-				break;
+		/* TIDs advance one at a time, including across zero. */
+		if (pass != PASS_SCAN && next_commit_ID == info->end_transaction)
+			break;
+		/* Exhaustion is ambiguous, even if the final block was a commit. */
+		if (!remaining) {
+			printk(KERN_ERR "JBD2: recovery exceeded journal ring\n");
+			return -EFSCORRUPTED;
+		}
 
 		jbd_debug(2, "Scanning for sequence ID %u at %lu/%lu\n",
 			  next_commit_ID, next_log_block, journal->j_last);
@@ -520,6 +528,7 @@ static int do_one_pass(journal_t *journal,
 
 		next_log_block++;
 		wrap(journal, next_log_block);
+		remaining--;
 
 		/* What kind of buffer is it?
 		 *
@@ -564,6 +573,14 @@ static int do_one_pass(journal_t *journal,
 				brelse(bh);
 				goto failed;
 			}
+			nr_tags = count_tags(journal, bh);
+			if (nr_tags < 0 || (unsigned long)nr_tags > remaining) {
+				printk(KERN_ERR "JBD2: invalid descriptor length in log\n");
+				brelse(bh);
+				return -EFSCORRUPTED;
+			}
+			/* Reserve the payload before either skipping or reading it. */
+			remaining -= nr_tags;
 
 			/* If it is a valid descriptor block, replay it
 			 * in pass REPLAY; if journal_checksums enabled, then
@@ -572,18 +589,22 @@ static int do_one_pass(journal_t *journal,
 			if (pass != PASS_REPLAY) {
 				if (pass == PASS_SCAN &&
 				    jbd2_has_feature_checksum(journal) &&
-				    !info->end_transaction) {
-					if (calc_chksums(journal, bh,
+				    !info->end_transaction_set) {
+					err = calc_chksums(journal, bh,
 							&next_log_block,
-							&crc32_sum)) {
+							&crc32_sum, nr_tags);
+					if (err) {
 						put_bh(bh);
-						break;
+						goto failed;
 					}
 					put_bh(bh);
 					continue;
 				}
-				next_log_block += count_tags(journal, bh);
-				wrap(journal, next_log_block);
+				if ((unsigned long)nr_tags >= journal->j_last - next_log_block)
+					next_log_block = journal->j_first +
+						(nr_tags - (journal->j_last - next_log_block));
+				else
+					next_log_block += nr_tags;
 				put_bh(bh);
 				continue;
 			}
@@ -593,8 +614,7 @@ static int do_one_pass(journal_t *journal,
 			 * getting done here! */
 
 			tagp = &bh->b_data[sizeof(journal_header_t)];
-			while ((tagp - bh->b_data + tag_bytes)
-			       <= journal->j_blocksize - descr_csum_size) {
+			while (nr_tags-- > 0) {
 				unsigned long io_block;
 
 				tag = (journal_block_tag_t *) tagp;
@@ -662,7 +682,16 @@ static int do_one_pass(journal_t *journal,
 						goto failed;
 					}
 
-					lock_buffer(nbh);
+					/* The legacy void lock_buffer() does not wait on
+					 * contention in this port. Never replay into a buffer
+					 * whose lock is owned by another thread. */
+					if (!try_lock_buffer(nbh)) {
+						err = -EIO;
+						brelse(nbh);
+						brelse(obh);
+						brelse(bh);
+						goto failed;
+					}
 					memcpy(nbh->b_data, obh->b_data,
 							journal->j_blocksize);
 					if (flags & JBD2_FLAG_ESCAPE) {
@@ -682,20 +711,21 @@ static int do_one_pass(journal_t *journal,
 				}
 
 			skip_write:
-				tagp += tag_bytes;
-				/* csum3 tags have no UUID trailer. */
-				if (!jbd2_has_feature_csum3(journal) &&
-				    !(flags & JBD2_FLAG_SAME_UUID))
-					tagp += 16;
-
-				if (flags & JBD2_FLAG_LAST_TAG)
+				if (!nr_tags)
 					break;
+				tagp += tag_bytes;
+				if (!(flags & JBD2_FLAG_SAME_UUID))
+					tagp += 16;
 			}
 
 			brelse(bh);
 			continue;
 
 		case JBD2_COMMIT_BLOCK:
+			if (pass == PASS_SCAN && !remaining) {
+				brelse(bh);
+				return -EFSCORRUPTED;
+			}
 			/*     How to differentiate between interrupted commit
 			 *               and journal corruption ?
 			 *
@@ -731,6 +761,12 @@ static int do_one_pass(journal_t *journal,
 			 * are present verify them in PASS_SCAN; else not
 			 * much to do other than move on to the next sequence
 			 * number. */
+			if (pass == PASS_SCAN && info->end_transaction_set) {
+				journal->j_failed_commit = info->end_transaction;
+				journal->j_failed_commit_set = 1;
+				brelse(bh);
+				goto done;
+			}
 			if (pass == PASS_SCAN &&
 			    jbd2_has_feature_checksum(journal)) {
 				int chksum_err, chksum_seen;
@@ -740,13 +776,6 @@ static int do_one_pass(journal_t *journal,
 					be32_to_cpu(cbh->h_chksum[0]);
 
 				chksum_err = chksum_seen = 0;
-
-				if (info->end_transaction) {
-					journal->j_failed_commit =
-						info->end_transaction;
-					brelse(bh);
-					break;
-				}
 
 				if (crc32_sum == found_chksum &&
 				    cbh->h_chksum_type == JBD2_CRC32_CHKSUM &&
@@ -771,12 +800,14 @@ static int do_one_pass(journal_t *journal,
 
 				if (chksum_err) {
 					info->end_transaction = next_commit_ID;
+					info->end_transaction_set = 1;
 
 					if (!jbd2_has_feature_async_commit(journal)) {
 						journal->j_failed_commit =
 							next_commit_ID;
+						journal->j_failed_commit_set = 1;
 						brelse(bh);
-						break;
+						goto done;
 					}
 				}
 				crc32_sum = ~0;
@@ -785,12 +816,14 @@ static int do_one_pass(journal_t *journal,
 			    !jbd2_commit_block_csum_verify(journal,
 							   bh->b_data)) {
 				info->end_transaction = next_commit_ID;
+				info->end_transaction_set = 1;
 
 				if (!jbd2_has_feature_async_commit(journal)) {
 					journal->j_failed_commit =
 						next_commit_ID;
+					journal->j_failed_commit_set = 1;
 					brelse(bh);
-					break;
+					goto done;
 				}
 			}
 			brelse(bh);
@@ -829,8 +862,10 @@ static int do_one_pass(journal_t *journal,
 	 */
 
 	if (pass == PASS_SCAN) {
-		if (!info->end_transaction)
+		if (!info->end_transaction_set) {
 			info->end_transaction = next_commit_ID;
+			info->end_transaction_set = 1;
+		}
 	} else {
 		/* It's really bad news if different passes end up at
 		 * different places (but possible due to IO errors). */

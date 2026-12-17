@@ -41,8 +41,8 @@ Ext2LoadInternalJournal(
     Jcb->Inode.i_ino = jNo;
     Jcb->Inode.i_sb = &Vcb->sb;
     if (!Ext2LoadInode(Vcb, &Jcb->Inode)) {
-        DbgBreak();
         Ext2FreeMcb(Vcb, Jcb);
+        Jcb = NULL;
         goto errorout;
     }
 
@@ -104,20 +104,25 @@ Ext2RecoverJournal(
     struct super_block *    sb = &Vcb->sb;
     struct inode *          ji = NULL;
     journal_t *             journal = NULL;
-    struct ext3_super_block *esb;
 
     ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE);
 
+    /* Loading/resetting the journal writes even when no replay is needed. */
+    if (IsVcbReadOnly(Vcb)) {
+        rc = -EROFS;
+        goto errorout;
+    }
+
     /* check journal inode number */
     if (!Ext2CheckJournal(Vcb, &jNo)) {
-        rc = -1;
+        rc = -EINVAL;
         goto errorout;
     }
 
     /* allocate journal Mcb */
     jcb =  Ext2LoadInternalJournal(Vcb, jNo);
     if (!jcb) {
-        rc = -6;
+        rc = -EIO;
         goto errorout;
     }
 
@@ -130,39 +135,55 @@ Ext2RecoverJournal(
     /* initialzation succeeds ? */
     if (!journal) {
         DEBUG(DL_ERR, ( "jbd2_journal_init_inode failed\n"));
-        iput(ji);
-        rc = -8;
+        rc = -ENOMEM;
         goto errorout;
     }
 
-	if (ext4_has_feature_journal_needs_recovery(sb)) {
+    if (ext4_has_feature_journal_needs_recovery(sb)) {
         /* loading the journal will do a recover */
-		rc = jbd2_journal_load(journal);
+        rc = jbd2_journal_load(journal);
 
         if (0 != rc) {
             DEBUG(DL_ERR, ( "Ext2Fsd: recover_journal: failed "
                  "to recover journal data. rc=%d\n", rc));
-            rc = -9;
-            //goto errorout;
+            goto errorout;
         }
 
         /* reload super_block and group_description */
-        Ext2RefreshSuper(IrpContext, Vcb);
-        Ext2RefreshGroup(IrpContext, Vcb);
+        if (!Ext2RefreshSuper(IrpContext, Vcb) ||
+            !Ext2RefreshGroup(IrpContext, Vcb)) {
+            rc = -EIO;
+            goto errorout;
+        }
+
+        rc = sync_blockdev(bd);
+        if (rc)
+            goto errorout;
 
         /* clear recover flag in sb */
-        if (rc == 0) {
-            ClearLongFlag(
-                Vcb->SuperBlock->s_feature_incompat,
-                EXT3_FEATURE_INCOMPAT_RECOVER);
-            Ext2SaveSuper(IrpContext, Vcb);
-            sync_blockdev(bd);
-            ClearLongFlag(Vcb->Flags, VCB_JOURNAL_RECOVER);
+        ClearLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                      EXT3_FEATURE_INCOMPAT_RECOVER);
+        if (!Ext2SaveSuper(IrpContext, Vcb)) {
+            rc = -EIO;
+        } else {
+            rc = sync_blockdev(bd);
         }
+        if (rc) {
+            /* A failed clear must not leave a clean cached superblock. */
+            SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                        EXT3_FEATURE_INCOMPAT_RECOVER);
+            if (Ext2SaveSuper(IrpContext, Vcb))
+                sync_blockdev(bd);
+            goto errorout;
+        }
+        ClearLongFlag(Vcb->Flags, VCB_JOURNAL_RECOVER);
     }
     else {
-        /* if the journal is clean wipe it */
-		rc = jbd2_journal_wipe(journal, !IsVcbReadOnly(Vcb));
+        /* Wipe only suppresses old replay; load/reset initializes the ring
+         * and clears JBD2_ABORT before metadata transactions can start. */
+        rc = jbd2_journal_wipe(journal, 1);
+        if (!rc)
+            rc = jbd2_journal_load(journal);
     }
 
 errorout:
@@ -172,6 +193,9 @@ errorout:
         EXT4_SB(sb)->s_journal_mcb = jcb;
     } else {
         if (journal) {
+            /* The inode is embedded in jcb, not a separately allocated
+             * Linux inode.  The MCB remains its sole owner on this path. */
+            journal->j_inode = NULL;
             jbd2_journal_destroy(journal);
         }
         if (jcb) {
@@ -216,6 +240,8 @@ Ext2JournalStart(
     if (IS_ERR(handle)) {
         int err = (int)PTR_ERR(handle);
         DEBUG(DL_ERR, ("Ext2JournalStart: failed rc=%d\n", err));
+        if (err == -EAGAIN)
+            return STATUS_CANT_WAIT;
         if (err == -EIO)
             return STATUS_UNEXPECTED_IO_ERROR;
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -226,7 +252,8 @@ Ext2JournalStart(
 }
 
 /*
- * Commit and close the active JBD2 transaction on this IRP context.
+ * Close the active JBD2 transaction on this IRP context. Normal stops
+ * defer the commit; mount replay explicitly requests sync-on-close.
  * Safe no-op if no handle is active.
  */
 NTSTATUS
@@ -260,29 +287,36 @@ Ext2JournalStop(
 
 /*
  * Conditional start: opens a transaction only if none is already active.
- * Returns TRUE if this call opened the transaction (caller must Stop).
- * Returns FALSE if a transaction was already active (caller must NOT Stop).
+ * Reports admission failure separately from ownership.  Only an owned
+ * transaction may be stopped by the caller.
  *
  * Use this in callees that may be invoked both from journaled top-level
  * paths and from standalone (no outer transaction) paths.
  */
-BOOLEAN
+NTSTATUS
 Ext2JournalNestedStart(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN PEXT2_VCB            Vcb,
-    IN ULONG                Blocks
+    IN ULONG                Blocks,
+    OUT PBOOLEAN            OwnsTxn
 )
 {
+    NTSTATUS Status;
+
+    *OwnsTxn = FALSE;
     if (!IrpContext)
-        return FALSE;
+        return (Vcb && EXT4_SB(&Vcb->sb)->s_journal) ?
+               STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
 
     if (IrpContext->Handle)
-        return FALSE;
+        return STATUS_SUCCESS;
 
-    if (!NT_SUCCESS(Ext2JournalStart(IrpContext, Vcb, Blocks)))
-        return FALSE;
+    Status = Ext2JournalStart(IrpContext, Vcb, Blocks);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    return IrpContext->Handle != NULL;
+    *OwnsTxn = IrpContext->Handle != NULL;
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -319,12 +353,34 @@ Ext2JournalRevokeBlock(
  * replay walks chain, finishes each pending unlink, splices
  * out, persists SB.
  *
- * Concurrency: callers hold Vcb->MainResource (or have already
- * serialized via FS top-level locks). No internal lock here.
+ * McbLock protects live-copy lifetimes; s_gd_lock serializes chain edits
+ * and inode saves. Both locks are released before transaction stop.
  *
  * No-op if no journal (best effort; without journal we can't
  * make the SB+inode update atomic anyway).
  */
+
+BOOLEAN Ext2GetOrphanState(PEXT2_VCB Vcb, ULONG Ino, ULONG *Member, ULONG *Next);
+BOOLEAN Ext2SaveOrphanInode(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
+                           struct inode *Inode);
+
+static VOID
+Ext2PublishOrphanState(PEXT2_VCB Vcb, ULONG Ino, ULONG Member, ULONG Next)
+{
+    PLIST_ENTRY link;
+    PEXT2_MCB Mcb;
+
+    /* Caller holds McbLock exclusive and s_gd_lock. Never retain pointers
+     * after unlocking, or acquire any FCB resource while walking. */
+    for (link = Vcb->McbList.Flink; link != &Vcb->McbList; link = link->Flink) {
+        Mcb = CONTAINING_RECORD(link, EXT2_MCB, Link);
+        if (Mcb->Inode.i_ino == Ino) {
+            Mcb->Inode.i_orphan = Member;
+            Mcb->Inode.i_dtime = Next;
+        }
+    }
+    Ext2InvalidateInodeCache(Vcb, Ino);
+}
 
 static BOOLEAN
 Ext2OrphanLoadInode(
@@ -339,14 +395,16 @@ Ext2OrphanLoadInode(
     return Ext2LoadInode(Vcb, Inode);
 }
 
-NTSTATUS
-Ext2OrphanAdd(
+static NTSTATUS
+Ext2OrphanAddLocked(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN PEXT2_VCB            Vcb,
     IN struct inode *       Inode
 )
 {
     ULONG OldHead;
+    ULONG OldDtime;
+    ULONG Member, Next;
 
     if (!Vcb || !Inode || Inode->i_ino == 0)
         return STATUS_SUCCESS;
@@ -354,16 +412,14 @@ Ext2OrphanAdd(
     if (!EXT4_SB(&Vcb->sb)->s_journal)
         return STATUS_SUCCESS;
 
-    /*
-     * Idempotent: the in-memory membership bit (set on Add, cleared on
-     * Del / replay splice) makes a mid-chain double-add impossible — the
-     * on-disk head==self check alone cannot catch tail re-adds (tail
-     * nodes have NEXT_ORPHAN == 0) and a duplicate link would cycle the
-     * chain.  Head==self also covers the fresh-mount case where memory
-     * state was lost but the on-disk head still points at us.
-     */
-    if (Inode->i_orphan)
+    /* Membership is authoritative even for independently loaded copies. */
+    if (!Ext2GetOrphanState(Vcb, Inode->i_ino, &Member, &Next))
+        return STATUS_FILE_CORRUPT_ERROR;
+    Inode->i_orphan = Member;
+    if (Member) {
+        Inode->i_dtime = Next;
         return STATUS_SUCCESS;
+    }
 
     OldHead = le32_to_cpu(Vcb->SuperBlock->s_last_orphan);
     if (OldHead == Inode->i_ino)
@@ -373,20 +429,34 @@ Ext2OrphanAdd(
      * Repurpose i_dtime as NEXT_ORPHAN. Caller must NOT have set
      * deletion time yet — that happens after OrphanDel.
      */
+    OldDtime = Inode->i_dtime;
     Inode->i_dtime = OldHead;
     Inode->i_orphan = 1;
     Vcb->SuperBlock->s_last_orphan = cpu_to_le32(Inode->i_ino);
 
-    Ext2SaveInode(IrpContext, Vcb, Inode);
-    Ext2SaveSuper(IrpContext, Vcb);
+    if (!Ext2SaveOrphanInode(IrpContext, Vcb, Inode) ||
+        !Ext2SaveSuper(IrpContext, Vcb)) {
+        if (IrpContext && IrpContext->Handle) {
+            handle_t *handle = IrpContext->Handle;
+            if (!handle->h_err)
+                handle->h_err = -EIO;
+        }
+        DEBUG(DL_ERR, ("Ext2OrphanAdd: failed to save orphan ino=%xh\n",
+                       Inode->i_ino));
+        Vcb->SuperBlock->s_last_orphan = cpu_to_le32(OldHead);
+        Inode->i_dtime = OldDtime;
+        Inode->i_orphan = 0;
+        return STATUS_IO_DEVICE_ERROR;
+    }
 
+    Ext2PublishOrphanState(Vcb, Inode->i_ino, 1, OldHead);
     DEBUG(DL_INF, ("Ext2OrphanAdd: ino=%xh next=%xh\n",
                    Inode->i_ino, OldHead));
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-Ext2OrphanDel(
+static NTSTATUS
+Ext2OrphanDelLocked(
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN PEXT2_VCB            Vcb,
     IN struct inode *       Inode
@@ -395,7 +465,9 @@ Ext2OrphanDel(
     ULONG ino;
     ULONG cur;
     ULONG guard = 0;
+    ULONG oldHead, oldDtime, oldOrphan;
     struct inode prev;
+    ULONG Member, Next;
 
     if (!Vcb || !Inode || Inode->i_ino == 0)
         return STATUS_SUCCESS;
@@ -404,16 +476,32 @@ Ext2OrphanDel(
         return STATUS_SUCCESS;
 
     ino = Inode->i_ino;
-    cur = le32_to_cpu(Vcb->SuperBlock->s_last_orphan);
-    if (cur == 0)
+    if (!Ext2GetOrphanState(Vcb, ino, &Member, &Next))
+        return STATUS_FILE_CORRUPT_ERROR;
+    if (!Member) {
+        if (Inode->i_orphan)
+            Inode->i_dtime = 0;
+        Inode->i_orphan = 0;
         return STATUS_SUCCESS;
+    }
+    Inode->i_orphan = Member;
+    Inode->i_dtime = Next;
+    cur = le32_to_cpu(Vcb->SuperBlock->s_last_orphan);
+    oldHead = cur;
+    oldDtime = Inode->i_dtime;
+    oldOrphan = Inode->i_orphan;
+    if (cur == 0)
+        return Inode->i_orphan ? STATUS_FILE_CORRUPT_ERROR : STATUS_SUCCESS;
 
     if (cur == ino) {
         Vcb->SuperBlock->s_last_orphan = cpu_to_le32(Inode->i_dtime);
-        Ext2SaveSuper(IrpContext, Vcb);
+        if (!Ext2SaveSuper(IrpContext, Vcb))
+            goto save_failure;
         Inode->i_dtime = 0;
         Inode->i_orphan = 0;
-        Ext2SaveInode(IrpContext, Vcb, Inode);
+        if (!Ext2SaveOrphanInode(IrpContext, Vcb, Inode))
+            goto save_failure;
+        Ext2PublishOrphanState(Vcb, ino, 0, 0);
         DEBUG(DL_INF, ("Ext2OrphanDel: ino=%xh (head)\n", ino));
         return STATUS_SUCCESS;
     }
@@ -422,14 +510,18 @@ Ext2OrphanDel(
     while (cur != 0 && cur != ino && guard++ < 0x10000) {
         if (!Ext2OrphanLoadInode(Vcb, cur, &prev)) {
             DEBUG(DL_ERR, ("Ext2OrphanDel: load %xh failed\n", cur));
-            break;
+            return STATUS_IO_DEVICE_ERROR;
         }
         if (prev.i_dtime == ino) {
             prev.i_dtime = Inode->i_dtime;
-            Ext2SaveInode(IrpContext, Vcb, &prev);
+            if (!Ext2SaveOrphanInode(IrpContext, Vcb, &prev))
+                goto save_failure;
             Inode->i_dtime = 0;
             Inode->i_orphan = 0;
-            Ext2SaveInode(IrpContext, Vcb, Inode);
+            if (!Ext2SaveOrphanInode(IrpContext, Vcb, Inode))
+                goto save_failure;
+            Ext2PublishOrphanState(Vcb, prev.i_ino, 1, prev.i_dtime);
+            Ext2PublishOrphanState(Vcb, ino, 0, 0);
             DEBUG(DL_INF, ("Ext2OrphanDel: ino=%xh (after %xh)\n",
                            ino, prev.i_ino));
             return STATUS_SUCCESS;
@@ -437,11 +529,67 @@ Ext2OrphanDel(
         cur = prev.i_dtime;
     }
 
-    /* not on list — paranoia: just clear our pointer */
+    if (Inode->i_orphan) {
+        DEBUG(DL_ERR, ("Ext2OrphanDel: ino=%xh missing from chain\n", ino));
+        return STATUS_FILE_CORRUPT_ERROR;
+    }
+    /* Not on the list and not marked as a member. */
     Inode->i_dtime = 0;
     Inode->i_orphan = 0;
     DEBUG(DL_WRN, ("Ext2OrphanDel: ino=%xh not on chain\n", ino));
     return STATUS_SUCCESS;
+
+save_failure:
+    if (IrpContext && IrpContext->Handle) {
+        handle_t *handle = IrpContext->Handle;
+        if (!handle->h_err)
+            handle->h_err = -EIO;
+    }
+    Vcb->SuperBlock->s_last_orphan = cpu_to_le32(oldHead);
+    Inode->i_dtime = oldDtime;
+    Inode->i_orphan = oldOrphan;
+    return STATUS_IO_DEVICE_ERROR;
+}
+
+NTSTATUS
+Ext2OrphanAdd(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb, struct inode *Inode)
+{
+    NTSTATUS Status;
+    if (!Vcb || !Inode || !EXT4_SB(&Vcb->sb)->s_journal)
+        return STATUS_SUCCESS;
+    /* Separate temporary handles for inode and SB would split the splice. */
+    if (!IrpContext || !IrpContext->Handle)
+        return STATUS_INVALID_PARAMETER;
+    if (((handle_t *)IrpContext->Handle)->h_err)
+        return STATUS_IO_DEVICE_ERROR;
+    ExAcquireResourceExclusiveLite(&Vcb->McbLock, TRUE);
+    ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+    Status = Ext2OrphanAddLocked(IrpContext, Vcb, Inode);
+    if (!NT_SUCCESS(Status) && !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = -EIO;
+    ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    ExReleaseResourceLite(&Vcb->McbLock);
+    return Status;
+}
+
+NTSTATUS
+Ext2OrphanDel(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb, struct inode *Inode)
+{
+    NTSTATUS Status;
+    if (!Vcb || !Inode || !EXT4_SB(&Vcb->sb)->s_journal)
+        return STATUS_SUCCESS;
+    if (!IrpContext || !IrpContext->Handle)
+        return STATUS_INVALID_PARAMETER;
+    if (((handle_t *)IrpContext->Handle)->h_err)
+        return STATUS_IO_DEVICE_ERROR;
+    ExAcquireResourceExclusiveLite(&Vcb->McbLock, TRUE);
+    ExAcquireResourceExclusiveLite(&Vcb->sbi.s_gd_lock, TRUE);
+    Status = Ext2OrphanDelLocked(IrpContext, Vcb, Inode);
+    if (!NT_SUCCESS(Status) && !((handle_t *)IrpContext->Handle)->h_err)
+        ((handle_t *)IrpContext->Handle)->h_err = -EIO;
+    ExReleaseResourceLite(&Vcb->sbi.s_gd_lock);
+    ExReleaseResourceLite(&Vcb->McbLock);
+    return Status;
 }
 
 /*
@@ -472,12 +620,46 @@ Ext2ProcessOrphanList(
     if (!EXT4_SB(&Vcb->sb)->s_journal)
         return STATUS_SUCCESS;
 
-    /*
-     * No hard cap: Linux ext4_orphan_cleanup processes the entire chain.
-     * The 0x10000 guard is only a safety net against on-disk corruption
-     * (cyclic chain) — log a warning and leave s_last_orphan intact so
-     * the next mount can retry from where we stopped.
-     */
+    /* Replay owns each transaction and runs before the commit thread. */
+    if (!IrpContext || IrpContext->Handle || Vcb->KjournaldThread)
+        return STATUS_INVALID_PARAMETER;
+
+    /* Validate the whole chain before changing its head. A cycle can otherwise
+     * lead back to an inode already freed by an earlier replay transaction.
+     * Brent's cycle detection needs no allocation and the same work limit as
+     * replay. The raw inode loader verifies the checksum without performing
+     * an additional membership scan for every node. */
+    {
+        ULONG current = le32_to_cpu(Vcb->SuperBlock->s_last_orphan);
+        ULONG anchor = current, power = 1, distance = 0, count = 0;
+        struct inode entry;
+
+        while (current) {
+            if (count++ >= 0x10000)
+                return STATUS_NOT_SUPPORTED;
+            if (current < EXT4_GOOD_OLD_FIRST_INO || current > INODES_COUNT)
+                return STATUS_FILE_CORRUPT_ERROR;
+            RtlZeroMemory(&entry, sizeof(entry));
+            entry.i_ino = current;
+            entry.i_sb = &Vcb->sb;
+            if (!Ext2LoadInodeForOrphanScan(Vcb, &entry))
+                return STATUS_NO_SUCH_FILE;
+            current = entry.i_dtime;
+            if (!current)
+                break;
+            if (current < EXT4_GOOD_OLD_FIRST_INO || current > INODES_COUNT)
+                return STATUS_FILE_CORRUPT_ERROR;
+            distance++;
+            if (current == anchor)
+                return STATUS_FILE_CORRUPT_ERROR;
+            if (distance == power) {
+                anchor = current;
+                power *= 2;
+                distance = 0;
+            }
+        }
+    }
+
     while ((ino = le32_to_cpu(Vcb->SuperBlock->s_last_orphan)) != 0) {
 
         if (processed >= 0x10000) {
@@ -489,9 +671,14 @@ Ext2ProcessOrphanList(
 
         PEXT2_MCB   Mcb = NULL;
         ULONG       next;
-        BOOLEAN     OwnsTxn = FALSE;
+        ULONG       i;
         LARGE_INTEGER Target;
-        NTSTATUS    TruncStatus;
+        NTSTATUS    StopStatus;
+
+        if (ino < EXT4_GOOD_OLD_FIRST_INO || ino > INODES_COUNT) {
+            Status = STATUS_FILE_CORRUPT_ERROR;
+            break;
+        }
 
         Mcb = Ext2AllocateMcb(Vcb, NULL, NULL, 0);
         if (!Mcb) {
@@ -515,61 +702,90 @@ Ext2ProcessOrphanList(
         }
 
         next = Mcb->Inode.i_dtime;
+        if (next == ino || (next &&
+            (next < EXT4_GOOD_OLD_FIRST_INO || next > INODES_COUNT))) {
+            Ext2FreeMcb(Vcb, Mcb);
+            Status = STATUS_FILE_CORRUPT_ERROR;
+            break;
+        }
 
         /* Mark on-chain for this transient inode: Ext2TruncateFile may
          * call Ext2OrphanAdd internally (shrink case), and the membership
          * bit makes that re-add a no-op instead of a chain cycle. */
         Mcb->Inode.i_orphan = 1;
 
-        OwnsTxn = Ext2JournalNestedStart(IrpContext, Vcb, 64);
+        /* The fast indirect truncate builds its cache only up to i_size.
+         * Until replay has a validated, restartable tree walker, do not
+         * splice an inode whose allocations it could silently miss. */
+        if (!INODE_HAS_EXTENT(&Mcb->Inode)) {
+            for (i = 0; i < sizeof(Mcb->Inode.i_block) / sizeof(Mcb->Inode.i_block[0]); i++) {
+                if (Mcb->Inode.i_block[i] != 0)
+                    break;
+            }
+            if (i != sizeof(Mcb->Inode.i_block) / sizeof(Mcb->Inode.i_block[0]) ||
+                Mcb->Inode.i_blocks != 0) {
+                Ext2FreeMcb(Vcb, Mcb);
+                Status = STATUS_NOT_SUPPORTED;
+                break;
+            }
+        }
+
+        Status = Ext2JournalStart(IrpContext, Vcb, 64);
+        if (!NT_SUCCESS(Status) || !IrpContext->Handle) {
+            Ext2FreeMcb(Vcb, Mcb);
+            if (NT_SUCCESS(Status))
+                Status = STATUS_UNEXPECTED_IO_ERROR;
+            break;
+        }
+        /* Stop normally defers. Mount replay must durably commit this
+         * splice before following its next pointer or starting kjournald. */
+        ((handle_t *)IrpContext->Handle)->h_sync = 1;
 
         DEBUG(DL_INF, ("Ext2ProcessOrphanList: ino=%xh nlink=%u next=%xh\n",
                        ino, Mcb->Inode.i_nlink, next));
 
+        Target.QuadPart = Mcb->Inode.i_nlink == 0 ? 0 :
+                          (LONGLONG)Mcb->Inode.i_size;
+        Status = Ext2TruncateFile(IrpContext, Vcb, Mcb, &Target);
+        if (!NT_SUCCESS(Status))
+            goto stop_orphan;
+
+        /* NEXT_ORPHAN clear, inode free and head splice are one atomic
+         * transaction. A failed partial transaction must be discarded. */
+        Status = Ext2OrphanDel(IrpContext, Vcb, &Mcb->Inode);
+        if (!NT_SUCCESS(Status)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto stop_orphan;
+        }
         if (Mcb->Inode.i_nlink == 0) {
-            /* finish unfinished delete */
-            Target.QuadPart = 0;
-            TruncStatus = Ext2TruncateFile(IrpContext, Vcb, Mcb, &Target);
-            if (!NT_SUCCESS(TruncStatus)) {
-                DEBUG(DL_ERR, ("Ext2ProcessOrphanList: truncate delete ino=%xh failed %xh\n",
-                               ino, TruncStatus));
-                if (OwnsTxn)
-                    Ext2JournalStop(IrpContext, Vcb);
-                Ext2FreeMcb(Vcb, Mcb);
-                Status = TruncStatus;
-                break;
-            }
-            /* clear NEXT_ORPHAN before final SaveInode so dtime
-               serializes as deletion time, not chain pointer */
-            Mcb->Inode.i_dtime = 0;
-            Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
-            Ext2FreeInode(IrpContext, Vcb, ino,
-                          S_ISDIR(Mcb->Inode.i_mode) ? EXT2_FT_DIR
-                                                     : EXT2_FT_REG_FILE);
-        } else {
-            /* truncate-orphan: free blocks past current i_size, keep inode */
-            Target.QuadPart = (LONGLONG)Mcb->Inode.i_size;
-            TruncStatus = Ext2TruncateFile(IrpContext, Vcb, Mcb, &Target);
-            if (!NT_SUCCESS(TruncStatus)) {
-                DEBUG(DL_ERR, ("Ext2ProcessOrphanList: truncate orphan ino=%xh failed %xh\n",
-                               ino, TruncStatus));
-                if (OwnsTxn)
-                    Ext2JournalStop(IrpContext, Vcb);
-                Ext2FreeMcb(Vcb, Mcb);
-                Status = TruncStatus;
-                break;
-            }
-            Mcb->Inode.i_dtime = 0;
-            Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
+            Status = Ext2FreeInode(IrpContext, Vcb, ino,
+                                   S_ISDIR(Mcb->Inode.i_mode) ? EXT2_FT_DIR :
+                                                              EXT2_FT_REG_FILE);
+            if (!NT_SUCCESS(Status))
+                goto stop_orphan;
         }
 
         /* splice head -> next, persist */
         Vcb->SuperBlock->s_last_orphan = cpu_to_le32(next);
-        Ext2SaveSuper(IrpContext, Vcb);
+        if (!Ext2SaveSuper(IrpContext, Vcb))
+            Status = STATUS_IO_DEVICE_ERROR;
 
-        if (OwnsTxn)
-            Ext2JournalStop(IrpContext, Vcb);
+stop_orphan:
+        /* Preserve the original handle error, if an earlier metadata
+         * operation has already poisoned this transaction. */
+        if (!NT_SUCCESS(Status) && !((handle_t *)IrpContext->Handle)->h_err)
+            ((handle_t *)IrpContext->Handle)->h_err = Ext2LinuxError(Status);
+        StopStatus = Ext2JournalStop(IrpContext, Vcb);
+        if (NT_SUCCESS(Status))
+            Status = StopStatus;
+        if (!NT_SUCCESS(Status)) {
+            Vcb->SuperBlock->s_last_orphan = cpu_to_le32(ino);
+            Mcb->Inode.i_dtime = next;
+            Ext2FreeMcb(Vcb, Mcb);
+            break;
+        }
 
+        Mcb->Inode.i_orphan = 0;
         Ext2FreeMcb(Vcb, Mcb);
         processed++;
     }
