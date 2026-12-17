@@ -3157,6 +3157,12 @@ Ext2InitializeVcb(
 VOID
 Ext2TearDownStream (IN PEXT2_VCB Vcb);
 
+NTSTATUS
+Ext2EnableVolumeJournal(
+    IN PEXT2_IRP_CONTEXT IrpContext,
+    IN PEXT2_VCB         Vcb
+);
+
 BOOLEAN
 Ext2DestroyVcb (IN PEXT2_VCB Vcb);
 

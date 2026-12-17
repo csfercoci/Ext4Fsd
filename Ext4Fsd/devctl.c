@@ -156,6 +156,69 @@ extern CHAR gVersion[];
 extern CHAR gTime[];
 extern CHAR gDate[];
 
+static NTSTATUS
+Ext2ApplyVolumeWritePolicy(
+    IN PEXT2_VCB Vcb,
+    IN BOOLEAN   Readonly,
+    IN BOOLEAN   Ext3Writable
+)
+{
+    NTSTATUS Status;
+    BOOLEAN  DesiredReadOnly = Readonly ||
+                               (Vcb->IsExt3fs && !Vcb->IsExt4fs && !Ext3Writable);
+
+    if (!IsFlagOn(Vcb->Flags, VCB_INITIALIZED)) {
+        Status = Ext2JournalAbortStatus(Vcb);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (Ext3Writable)
+            InterlockedOr((LONG *)&Vcb->Flags, VCB_FORCE_WRITING);
+        else
+            InterlockedAnd((LONG *)&Vcb->Flags, ~(LONG)VCB_FORCE_WRITING);
+        if (DesiredReadOnly)
+            InterlockedOr((LONG *)&Vcb->Flags, VCB_READ_ONLY);
+        else
+            InterlockedAnd((LONG *)&Vcb->Flags, ~(LONG)VCB_READ_ONLY);
+        return STATUS_SUCCESS;
+    }
+
+    if (DesiredReadOnly) {
+        if (!IsVcbReadOnly(Vcb)) {
+            Status = Ext2FlushFiles(NULL, Vcb, FALSE);
+            if (NT_SUCCESS(Status))
+                Status = Ext2FlushVolume(NULL, Vcb, FALSE);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
+        }
+        InterlockedOr((LONG *)&Vcb->Flags, VCB_READ_ONLY);
+        return STATUS_SUCCESS;
+    }
+
+    Status = Ext2JournalAbortStatus(Vcb);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (IsFlagOn(Vcb->Flags, VCB_RO_COMPAT_READ_ONLY | VCB_WRITE_PROTECTED)) {
+        InterlockedOr((LONG *)&Vcb->Flags, VCB_READ_ONLY);
+        return STATUS_SUCCESS;
+    }
+
+    if (Ext3Writable)
+        InterlockedOr((LONG *)&Vcb->Flags, VCB_FORCE_WRITING);
+
+    InterlockedAnd((LONG *)&Vcb->Flags, ~(LONG)VCB_READ_ONLY);
+    if (Vcb->IsExt3fs || Vcb->IsExt4fs) {
+        Status = Ext2EnableVolumeJournal(NULL, Vcb);
+        if (!NT_SUCCESS(Status)) {
+            InterlockedOr((LONG *)&Vcb->Flags, VCB_READ_ONLY);
+            return Status;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 Ext2ProcessGlobalProperty(
     IN  PDEVICE_OBJECT  DeviceObject,
@@ -220,39 +283,6 @@ Ext2ProcessGlobalProperty(
         ExAcquireResourceExclusiveLite(&Ext2Global->Resource, TRUE);
         GlobalDataResourceAcquired = TRUE;
 
-        /* Runtime global write-policy transitions are unsafe while a mount
-         * may be initializing outside VcbList. Reject them before modifying
-         * any property fields until mount admission is synchronized. */
-        if (!!Property->bReadonly ==
-                !!IsFlagOn(Ext2Global->Flags, EXT2_SUPPORT_WRITING) ||
-            (!Property->bReadonly &&
-             !!Property->bExt3Writable !=
-                !!IsFlagOn(Ext2Global->Flags, EXT3_FORCE_WRITING))) {
-            Status = STATUS_NOT_SUPPORTED;
-            __leave;
-        }
-
-        {
-            PLIST_ENTRY Entry;
-            for (Entry = Ext2Global->VcbList.Flink;
-                 Entry != &Ext2Global->VcbList; Entry = Entry->Flink) {
-                PEXT2_VCB MountedVcb = CONTAINING_RECORD(Entry, EXT2_VCB, Next);
-                BOOLEAN desired = Property->bReadonly ||
-                    (MountedVcb->IsExt3fs && !MountedVcb->IsExt4fs &&
-                     !Property->bExt3Writable);
-                if (IsMounted(MountedVcb) &&
-                    !!desired != !!IsVcbReadOnly(MountedVcb)) {
-                    Status = STATUS_NOT_SUPPORTED;
-                    __leave;
-                }
-                if (!desired) {
-                    Status = Ext2JournalAbortStatus(MountedVcb);
-                    if (!NT_SUCCESS(Status))
-                        __leave;
-                }
-            }
-        }
-
         switch (Property->Command) {
 
             case APP_CMD_SET_PROPERTY3:
@@ -298,18 +328,16 @@ Ext2ProcessGlobalProperty(
                 PLIST_ENTRY ListEntry = Ext2Global->VcbList.Flink;
                 while (ListEntry != &Ext2Global->VcbList) {
                     PEXT2_VCB Vcb = CONTAINING_RECORD(ListEntry, EXT2_VCB, Next);
+                    NTSTATUS  VcbStatus;
                     ListEntry = ListEntry->Flink;
 
-                    {
-                        BOOLEAN readonly = Property->bReadonly;
-                        if (Vcb->IsExt3fs && !Vcb->IsExt4fs && !Property->bExt3Writable)
-                            readonly = TRUE;
-                        if (readonly) {
-                            SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                        } else {
-                            ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                        }
-                    }
+                    ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE);
+                    VcbStatus = Ext2ApplyVolumeWritePolicy(Vcb,
+                                                           Property->bReadonly,
+                                                           Property->bExt3Writable);
+                    ExReleaseResourceLite(&Vcb->MainResource);
+                    if (NT_SUCCESS(Status) && !NT_SUCCESS(VcbStatus))
+                        Status = VcbStatus;
                 }
             }
 
@@ -374,23 +402,6 @@ Ext2ProcessVolumeProperty(
             }
         }
 
-        if (IsFlagOn(Vcb->Flags, VCB_INITIALIZED) &&
-            (Property->Command == APP_CMD_SET_PROPERTY ||
-             Property->Command == APP_CMD_SET_PROPERTY2 ||
-             Property->Command == APP_CMD_SET_PROPERTY3)) {
-            BOOLEAN desired = Property->bReadonly ||
-                (Vcb->IsExt3fs && !Vcb->IsExt4fs && !Property->bExt3Writable);
-            if (!!desired != !!IsVcbReadOnly(Vcb)) {
-                Status = STATUS_NOT_SUPPORTED;
-                __leave;
-            }
-            if (!desired) {
-                Status = Ext2JournalAbortStatus(Vcb);
-                if (!NT_SUCCESS(Status))
-                    __leave;
-            }
-        }
-
         switch (Property->Command) {
 
         case APP_CMD_SET_PROPERTY3:
@@ -439,79 +450,11 @@ Ext2ProcessVolumeProperty(
 
         case APP_CMD_SET_PROPERTY:
 
-            if (Property->bReadonly) {
-                if (IsFlagOn(Vcb->Flags, VCB_INITIALIZED) && !IsVcbReadOnly(Vcb)) {
-                    Status = Ext2FlushFiles(NULL, Vcb, FALSE);
-                    if (NT_SUCCESS(Status))
-                        Status = Ext2FlushVolume(NULL, Vcb, FALSE);
-                    if (!NT_SUCCESS(Status)) {
-                        __leave;
-                    }
-                    CcFlushCache(&Vcb->SectionObject, NULL, 0, NULL);
-                }
-                SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-
-            } else {
-
-                /* Initialized volumes were checked before any property
-                 * changes. During initial mount no journal may be present. */
-                if (!IsFlagOn(Vcb->Flags, VCB_INITIALIZED)) {
-                    Status = Ext2JournalAbortStatus(Vcb);
-                    if (!NT_SUCCESS(Status))
-                        __leave;
-                }
-
-                if (Property->bExt3Writable) {
-                    SetLongFlag(Vcb->Flags, VCB_FORCE_WRITING);
-                }
-
-                if (Vcb->IsExt4fs) {
-                    /* ext4: always attempt journal recovery, then go RW */
-                    if (IsFlagOn(Vcb->Flags, VCB_JOURNAL_RECOVER)) {
-                        ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                        Ext2RecoverJournal(NULL, Vcb);
-                        if (IsFlagOn(Vcb->Flags, VCB_JOURNAL_RECOVER)) {
-                            SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                        } else {
-                            ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                            /* Journal is loaded; start kjournald if it was
-                             * not started (initial mount went RO).  Without
-                             * this, ext4_journal_stop defers handles into
-                             * the FIFO but nothing ever commits them. */
-                            if (Vcb->sbi.s_journal && !Vcb->KjournaldThread) {
-                                Status = Ext2StartKjournald(Vcb);
-                                 if (!NT_SUCCESS(Status))
-                                     SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                             }
-                        }
-                    } else {
-                        ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                    }
-                } else if (!Vcb->IsExt3fs) {
-                    /* ext2: writable */
-                    ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                } else if (!Property->bExt3Writable) {
-                    /* ext3: RO unless bExt3Writable */
-                    SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                } else if (IsFlagOn(Vcb->Flags, VCB_JOURNAL_RECOVER)) {
-                    /* ext3 with force write: try recovery */
-                    ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                    Ext2RecoverJournal(NULL, Vcb);
-                    if (IsFlagOn(Vcb->Flags, VCB_JOURNAL_RECOVER)) {
-                        SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                    } else {
-                        ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                        /* Start kjournald if not already running (see
-                         * ext4 comment above). */
-                        if (Vcb->sbi.s_journal && !Vcb->KjournaldThread) {
-                            Status = Ext2StartKjournald(Vcb);
-                                 if (!NT_SUCCESS(Status))
-                                     SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                             }
-                    }
-                } else {
-                    ClearLongFlag(Vcb->Flags, VCB_READ_ONLY);
-                }
+            Status = Ext2ApplyVolumeWritePolicy(Vcb,
+                                                Property->bReadonly,
+                                                Property->bExt3Writable);
+            if (!NT_SUCCESS(Status)) {
+                __leave;
             }
 
             if (Property->Codepage[0]) {

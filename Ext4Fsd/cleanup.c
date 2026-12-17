@@ -111,7 +111,12 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
             if (IsFlagOn(FileObject->Flags, FO_FILE_MODIFIED) &&
                     IsFlagOn(Vcb->Flags, VCB_FLOPPY_DISK) &&
                     !IsVcbReadOnly(Vcb) ) {
-                Status = Ext2FlushFile(IrpContext, Fcb, Ccb);
+                Status = Ext2FlushFcbOrderedData(Fcb);
+                ExReleaseResourceLite(&Fcb->MainResource);
+                FcbResourceAcquired = FALSE;
+                if (NT_SUCCESS(Status)) {
+                    Status = Ext2JournalForceCommit(Vcb);
+                }
             }
             __leave;
         }

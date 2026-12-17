@@ -1476,6 +1476,7 @@ Ext2SetRenameInfo(
     BOOLEAN                 Mutated = FALSE;
 
     BOOLEAN                 bFcbLockAcquired = FALSE;
+    BOOLEAN                 bVcbLockAcquired = FALSE;
 
     PFILE_RENAME_INFORMATION    FRI;
 
@@ -1627,10 +1628,20 @@ Ext2SetRenameInfo(
         goto errorout;
     }
 
-    /* Open the rename transaction after the lookup and name allocations:
-     * from here on this request holds no resource it may wait for, so an
-     * admitted handle can always retire without deadlocking a force
-     * commit. (Replace-with-delete still narrows to one transaction.) */
+    if (NT_SUCCESS(LookupStatus) && ExistingMcb != Mcb) {
+        if (!ReplaceIfExists) {
+            Status = STATUS_OBJECT_NAME_COLLISION;
+            DEBUG(DL_RES, ("Ext2SetRenameInfo: Target file %wZ exists\n",
+                           &ExistingMcb->FullName));
+            goto errorout;
+        }
+        /* Acquire Vcb->MainResource before opening the journal handle so
+         * Ext2DeleteFile never blocks on Vcb->MainResource with an active
+         * cohort handle while a concurrent volume flush waits on the cohort. */
+        ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE);
+        bVcbLockAcquired = TRUE;
+    }
+
     if (!IrpContext->Handle && !IsVcbReadOnly(Vcb) &&
         EXT4_SB(&Vcb->sb)->s_journal) {
         BOOLEAN RenameOwnsTxn = FALSE;
@@ -1641,37 +1652,28 @@ Ext2SetRenameInfo(
     }
 
     if (NT_SUCCESS(LookupStatus) && ExistingMcb != Mcb) {
+        if ( (ExistingFcb = ExistingMcb->Fcb) && !IsMcbSymLink(ExistingMcb) ) {
 
-        if (!ReplaceIfExists) {
-
-            Status = STATUS_OBJECT_NAME_COLLISION;
-            DEBUG(DL_RES, ("Ext2SetRenameInfo: Target file %wZ exists\n",
-                           &ExistingMcb->FullName));
-            goto errorout;
-
-        } else {
-
-            if ( (ExistingFcb = ExistingMcb->Fcb) && !IsMcbSymLink(ExistingMcb) ) {
-
-                Status = Ext2IsFileRemovable(IrpContext, Vcb, ExistingFcb, Ccb);
-                if (!NT_SUCCESS(Status)) {
-                    DEBUG(DL_REN, ("Ext2SetRenameInfo: Target file %wZ cannot be removed.\n",
-                                   &ExistingMcb->FullName));
-                    goto errorout;
-                }
-            }
-
-            Status = Ext2DeleteFile(IrpContext, Vcb, ExistingFcb, ExistingMcb);
+            Status = Ext2IsFileRemovable(IrpContext, Vcb, ExistingFcb, Ccb);
             if (!NT_SUCCESS(Status)) {
-                DEBUG(DL_REN, ("Ext2SetRenameInfo: Failed to delete %wZ with status: %xh.\n",
-                               &FileName, Status));
-
+                DEBUG(DL_REN, ("Ext2SetRenameInfo: Target file %wZ cannot be removed.\n",
+                               &ExistingMcb->FullName));
                 goto errorout;
             }
-
-            Mutated = TRUE;
-            bTargetRemoved = TRUE;
         }
+
+        Status = Ext2DeleteFile(IrpContext, Vcb, ExistingFcb, ExistingMcb);
+        ExReleaseResourceLite(&Vcb->MainResource);
+        bVcbLockAcquired = FALSE;
+        if (!NT_SUCCESS(Status)) {
+            DEBUG(DL_REN, ("Ext2SetRenameInfo: Failed to delete %wZ with status: %xh.\n",
+                           &FileName, Status));
+
+            goto errorout;
+        }
+
+        Mutated = TRUE;
+        bTargetRemoved = TRUE;
     }
 
     /* remove directory entry of old name */
@@ -1825,6 +1827,11 @@ errorout:
         bFcbLockAcquired = FALSE;
     }
 
+    if (bVcbLockAcquired) {
+        ExReleaseResourceLite(&Vcb->MainResource);
+        bVcbLockAcquired = FALSE;
+    }
+
     if (NewEntry)
         Ext2FreeEntry(NewEntry);
 
@@ -1878,6 +1885,7 @@ Ext2SetLinkInfo(
     BOOLEAN                 Mutated = FALSE;
 
     BOOLEAN                 bFcbLockAcquired = FALSE;
+    BOOLEAN                 bVcbLockAcquired = FALSE;
 
     PFILE_LINK_INFORMATION  FLI;
 
@@ -2008,6 +2016,17 @@ Ext2SetLinkInfo(
         goto errorout;
     }
 
+    if (NT_SUCCESS(LookupStatus) && ExistingMcb != Mcb) {
+        if (!ReplaceIfExists) {
+            Status = STATUS_OBJECT_NAME_COLLISION;
+            DEBUG(DL_RES, ("Ext2SetRenameInfo: Target file %wZ exists\n",
+                           &ExistingMcb->FullName));
+            goto errorout;
+        }
+        ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE);
+        bVcbLockAcquired = TRUE;
+    }
+
     if (!IrpContext->Handle && !IsVcbReadOnly(Vcb) &&
         EXT4_SB(&Vcb->sb)->s_journal) {
         BOOLEAN LinkOwnsTxn = FALSE;
@@ -2018,35 +2037,26 @@ Ext2SetLinkInfo(
     }
 
     if (NT_SUCCESS(LookupStatus) && ExistingMcb != Mcb) {
-
-        if (!ReplaceIfExists) {
-
-            Status = STATUS_OBJECT_NAME_COLLISION;
-            DEBUG(DL_RES, ("Ext2SetRenameInfo: Target file %wZ exists\n",
-                           &ExistingMcb->FullName));
-            goto errorout;
-
-        } else {
-
-            if ( (ExistingFcb = ExistingMcb->Fcb) && !IsMcbSymLink(ExistingMcb) ) {
-                Status = Ext2IsFileRemovable(IrpContext, Vcb, ExistingFcb, Ccb);
-                if (!NT_SUCCESS(Status)) {
-                    DEBUG(DL_REN, ("Ext2SetRenameInfo: Target file %wZ cannot be removed.\n",
-                                   &ExistingMcb->FullName));
-                    goto errorout;
-                }
-            }
-
-            Status = Ext2DeleteFile(IrpContext, Vcb, ExistingFcb, ExistingMcb);
+        if ( (ExistingFcb = ExistingMcb->Fcb) && !IsMcbSymLink(ExistingMcb) ) {
+            Status = Ext2IsFileRemovable(IrpContext, Vcb, ExistingFcb, Ccb);
             if (!NT_SUCCESS(Status)) {
-                DEBUG(DL_REN, ("Ext2SetRenameInfo: Failed to delete %wZ with status: %xh.\n",
-                               &FileName, Status));
-
+                DEBUG(DL_REN, ("Ext2SetRenameInfo: Target file %wZ cannot be removed.\n",
+                               &ExistingMcb->FullName));
                 goto errorout;
             }
-            Mutated = TRUE;
-            bTargetRemoved = TRUE;
         }
+
+        Status = Ext2DeleteFile(IrpContext, Vcb, ExistingFcb, ExistingMcb);
+        ExReleaseResourceLite(&Vcb->MainResource);
+        bVcbLockAcquired = FALSE;
+        if (!NT_SUCCESS(Status)) {
+            DEBUG(DL_REN, ("Ext2SetRenameInfo: Failed to delete %wZ with status: %xh.\n",
+                           &FileName, Status));
+
+            goto errorout;
+        }
+        Mutated = TRUE;
+        bTargetRemoved = TRUE;
     }
 
     /* add new entry for new target name */
@@ -2096,6 +2106,11 @@ errorout:
     if (bFcbLockAcquired) {
         ExReleaseResourceLite(&Vcb->FcbLock);
         bFcbLockAcquired = FALSE;
+    }
+
+    if (bVcbLockAcquired) {
+        ExReleaseResourceLite(&Vcb->MainResource);
+        bVcbLockAcquired = FALSE;
     }
 
     if (TargetDcb) {
@@ -2160,9 +2175,23 @@ Ext2DeleteFile(
     }
 
     /* Deletion can remove the directory entry before reaching truncate.
-     * Reject indirect inodes before any of those mutations. */
-    if (!INODE_HAS_EXTENT(&Mcb->Inode))
-        return STATUS_NOT_SUPPORTED;
+     * Reject indirect inodes that hold allocated blocks before any of those
+     * mutations, while allowing inline fast symlinks and empty/special inodes. */
+    if (!INODE_HAS_EXTENT(&Mcb->Inode)) {
+        if (Mcb->Inode.i_blocks != 0)
+            return STATUS_NOT_SUPPORTED;
+        if (!S_ISLNK(Mcb->Inode.i_mode)) {
+            ULONG i;
+            if (IsZoneInited(Mcb) &&
+                (FsRtlNumberOfRunsInLargeMcb(&Mcb->Extents) != 0 ||
+                 FsRtlNumberOfRunsInLargeMcb(&Mcb->MetaExts) != 0))
+                return STATUS_NOT_SUPPORTED;
+            for (i = 0; i < sizeof(Mcb->Inode.i_block) / sizeof(Mcb->Inode.i_block[0]); i++) {
+                if (Mcb->Inode.i_block[i] != 0)
+                    return STATUS_NOT_SUPPORTED;
+            }
+        }
+    }
 
     if (!IsMcbSymLink(Mcb) && IsMcbDirectory(Mcb)) {
         if (!Ext2IsDirectoryEmpty(IrpContext, Vcb, Mcb)) {
@@ -2170,17 +2199,7 @@ Ext2DeleteFile(
         }
     }
 
-    /*
-     * Open journal transaction covering: dir entry removal, inode body
-     * updates, truncate-driven block frees, inode bitmap free,
-     * group desc / superblock updates. Budget generous: ~32 blocks.
-     */
-    if (IrpContext && !IrpContext->Handle) {
-        NTSTATUS JournalStatus = Ext2JournalStart(IrpContext, Vcb, 32);
-        if (!NT_SUCCESS(JournalStatus))
-            return JournalStatus;
-        OwnsTxn = IrpContext->Handle != NULL;
-    } else if (!IrpContext && EXT4_SB(&Vcb->sb)->s_journal) {
+    if (!IrpContext && EXT4_SB(&Vcb->sb)->s_journal) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -2190,6 +2209,20 @@ Ext2DeleteFile(
 
         ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE);
         VcbResourceAcquired = TRUE;
+
+        /*
+         * Open journal transaction AFTER Vcb->MainResource is held so an
+         * admitted cohort handle never blocks on Vcb->MainResource while a
+         * concurrent volume flush holds Vcb->MainResource in ForceCommit.
+         */
+        if (IrpContext && !IrpContext->Handle) {
+            NTSTATUS JournalStatus = Ext2JournalStart(IrpContext, Vcb, 32);
+            if (!NT_SUCCESS(JournalStatus)) {
+                Status = JournalStatus;
+                __leave;
+            }
+            OwnsTxn = IrpContext->Handle != NULL;
+        }
 
         ExAcquireResourceExclusiveLite(&Vcb->FcbLock, TRUE);
         bFcbLockAcquired = TRUE;

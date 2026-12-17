@@ -2611,7 +2611,8 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
                        le32_to_cpu(sb->s_feature_compat)));
 
         /* Reject mounting volume if we encounter unsupported incompat features */
-        if (FlagOn(sb->s_feature_incompat, ~EXT4_FEATURE_INCOMPAT_SUPP)) {
+        if (FlagOn(le32_to_cpu(sb->s_feature_incompat),
+                   ~(EXT4_FEATURE_INCOMPAT_SUPP | EXT4_FEATURE_INCOMPAT_DIRDATA))) {
             DEBUG(DL_ERR, ("Ext2InitializeVcb: REJECTED unsupported incompat=0x%x\n",
                            le32_to_cpu(sb->s_feature_incompat) & ~EXT4_FEATURE_INCOMPAT_SUPP));
             Status = STATUS_UNRECOGNIZED_VOLUME;
@@ -3002,10 +3003,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         if (features) {
             printk(KERN_ERR "EXT3-fs: %s: unsupported optional features in this volume: (%x).\n",
                    Vcb->sb.s_id, le32_to_cpu(features));
-            if (CanIWrite(Vcb)) {
-            } else {
-                SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-            }
+            SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
         }
 
         has_huge_files = EXT3_HAS_RO_COMPAT_FEATURE(&Vcb->sb, EXT4_FEATURE_RO_COMPAT_HUGE_FILE);
@@ -3345,6 +3343,64 @@ Ext2TearDownJournal(IN PEXT2_VCB Vcb, IN BOOLEAN CleanUnmount)
     }
 }
 
+NTSTATUS
+Ext2EnableVolumeJournal(
+    IN PEXT2_IRP_CONTEXT IrpContext,
+    IN PEXT2_VCB         Vcb
+)
+{
+    EXT2_IRP_CONTEXT LocalIrpContext;
+    NTSTATUS         Status;
+
+    if (!Vcb || (!Vcb->IsExt3fs && !Vcb->IsExt4fs))
+        return STATUS_SUCCESS;
+
+    if (Vcb->sbi.s_journal) {
+        if (!Vcb->KjournaldThread)
+            return Ext2StartKjournald(Vcb);
+        return STATUS_SUCCESS;
+    }
+
+    if (!IrpContext) {
+        RtlZeroMemory(&LocalIrpContext, sizeof(LocalIrpContext));
+        LocalIrpContext.Identifier.Type = EXT2ICX;
+        LocalIrpContext.Identifier.Size = sizeof(EXT2_IRP_CONTEXT);
+        LocalIrpContext.Flags = IRP_CONTEXT_FLAG_WAIT;
+        IrpContext = &LocalIrpContext;
+    }
+
+    Status = Ext2WinntError(Ext2RecoverJournal(IrpContext, Vcb));
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (!ext4_has_feature_journal_needs_recovery(&Vcb->sb)) {
+        SetLongFlag(Vcb->SuperBlock->s_feature_incompat,
+                    EXT4_FEATURE_INCOMPAT_RECOVER);
+        if (!Ext2SaveSuper(IrpContext, Vcb)) {
+            Status = STATUS_IO_DEVICE_ERROR;
+            goto cleanup;
+        }
+    }
+
+    Status = Ext2WinntError(sync_blockdev(&Vcb->bd));
+    if (!NT_SUCCESS(Status))
+        goto cleanup;
+
+    Status = Ext2ProcessOrphanList(IrpContext, Vcb);
+    if (!NT_SUCCESS(Status))
+        goto cleanup;
+
+    Status = Ext2StartKjournald(Vcb);
+    if (!NT_SUCCESS(Status))
+        goto cleanup;
+
+    return STATUS_SUCCESS;
+
+cleanup:
+    Ext2TearDownJournal(Vcb, FALSE);
+    return Status;
+}
+
 VOID
 Ext2TearDownStream(IN PEXT2_VCB Vcb)
 {
@@ -3424,6 +3480,7 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
     /* Defensive teardown drop: Ext2TearDownStream already dropped when a
      * stream existed; this covers the Volume==NULL path.  Idempotent. */
     Ext2DropBHEx(Vcb, TRUE);
+    Ext2PutGroup(Vcb);
 
     if (Vcb->bd.bd_bh_cache)
         kmem_cache_destroy(Vcb->bd.bd_bh_cache);

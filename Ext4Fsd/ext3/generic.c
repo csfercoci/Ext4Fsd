@@ -126,20 +126,14 @@ Ext2RefreshSuper (
 )
 {
     LONGLONG        offset;
-    IO_STATUS_BLOCK iosb;
 
     offset = (LONGLONG) SUPER_BLOCK_OFFSET;
-    if (!CcCopyRead(
-                Vcb->Volume,
-                (PLARGE_INTEGER)&offset,
+    if (!Ext2LoadBuffer(
+                IrpContext,
+                Vcb,
+                offset,
                 sizeof(EXT2_SUPER_BLOCK),
-                TRUE,
-                (PVOID)Vcb->SuperBlock,
-                &iosb )) {
-        return FALSE;
-    }
-
-    if (!NT_SUCCESS(iosb.Status)) {
+                (PVOID)Vcb->SuperBlock)) {
         return FALSE;
     }
 
@@ -512,10 +506,12 @@ Ext2RefreshGroup(
             LARGE_INTEGER offset;
             IO_STATUS_BLOCK iosb;
 
-            offset.QuadPart = (LONGLONG)bh->b_blocknr << BLOCK_BITS;
-            if (!CcCopyRead(Vcb->Volume, &offset, bh->b_size, TRUE,
-                            bh->b_data, &iosb) || !NT_SUCCESS(iosb.Status))
-                __leave;
+            if (!buffer_dirty(bh)) {
+                offset.QuadPart = (LONGLONG)bh->b_blocknr << BLOCK_BITS;
+                if (!CcCopyRead(Vcb->Volume, &offset, bh->b_size, TRUE,
+                                bh->b_data, &iosb) || !NT_SUCCESS(iosb.Status))
+                    __leave;
+            }
             set_buffer_uptodate(bh);
         }
 

@@ -938,6 +938,25 @@ int submit_bh(int rw, struct buffer_head *bh)
             set_buffer_write_io_error(bh);
             set_buffer_dirty(bh);
         }
+    } else {
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            err = -EIO;
+        } else {
+            offset.QuadPart = ((LONGLONG)bh->b_blocknr) << BLOCK_BITS;
+            __try {
+                if (CcPinRead(Vcb->Volume, &offset, bh->b_size,
+                              PIN_WAIT, &bcb, &data)) {
+                    RtlCopyMemory(bh->b_data, data, bh->b_size);
+                    set_buffer_uptodate(bh);
+                } else {
+                    err = -EIO;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                err = Ext2LinuxError(GetExceptionCode());
+            }
+            if (bcb)
+                CcUnpinData(bcb);
+        }
     }
     unlock_buffer(bh);
     put_bh(bh);
@@ -1222,10 +1241,10 @@ int ext2_flush_dirty_buffers(struct block_device *bdev)
             cursor = bh->b_blocknr;
             started = TRUE;
             if (bh->b_journal_managed || atomic_read(&bh->b_journal_refs)) {
-                /* Skipping a journal-owned image is not evidence that its
-                 * pending writes or prior errors have reached the cache. */
-                if (!err && (buffer_dirty(bh) || buffer_write_io_error(bh) ||
-                             atomic_read(&bh->b_journal_refs)))
+                /* Journal-managed buffers reach disk via journal snapshots;
+                 * surface an error only if an unjournaled dirty flag or write
+                 * I/O error was left on the live buffer. */
+                if (!err && (buffer_dirty(bh) || buffer_write_io_error(bh)))
                     err = -EIO;
                 continue;
             }

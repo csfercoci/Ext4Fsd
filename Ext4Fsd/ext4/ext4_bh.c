@@ -31,7 +31,12 @@ extents_bread(struct super_block *sb, sector_t block)
 struct buffer_head *
 extents_bwrite(struct super_block *sb, sector_t block)
 {
-    return sb_getblk_zero(sb, block);
+    struct buffer_head *bh = sb_getblk_zero(sb, block);
+    if (bh) {
+        RtlZeroMemory(bh->b_data, bh->b_size);
+        set_buffer_uptodate(bh);
+    }
+    return bh;
 
 }
 
