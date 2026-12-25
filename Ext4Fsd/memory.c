@@ -2353,6 +2353,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         ExInitializeResourceLite(&Vcb->McbLock);
         ExInitializeResourceLite(&Vcb->FcbLock);
         ExInitializeResourceLite(&Vcb->sbi.s_gd_lock);
+        KeInitializeMutex(&Vcb->CommitMutex, 0);
 #ifndef _WIN2K_TARGET_
         ExInitializeFastMutex(&Vcb->Mutex);
         FsRtlSetupAdvancedHeader(&Vcb->Header,  &Vcb->Mutex);
@@ -2602,7 +2603,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
          */
         features = EXT3_HAS_INCOMPAT_FEATURE(&Vcb->sb, ~EXT4_FEATURE_INCOMPAT_SUPP);
         if (features & EXT4_FEATURE_INCOMPAT_DIRDATA) {
-            SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
+            SetLongFlag(Vcb->Flags, VCB_RO_COMPAT_READ_ONLY | VCB_READ_ONLY);
             ClearFlag(features, EXT4_FEATURE_INCOMPAT_DIRDATA);
         }
         if (features) {
@@ -2617,10 +2618,7 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         if (features) {
             printk(KERN_ERR "EXT3-fs: %s: unsupported optional features in this volume: (%x).\n",
                    Vcb->sb.s_id, le32_to_cpu(features));
-            if (CanIWrite(Vcb)) {
-            } else {
-                SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
-            }
+            SetLongFlag(Vcb->Flags, VCB_RO_COMPAT_READ_ONLY | VCB_READ_ONLY);
         }
 
         has_huge_files = EXT3_HAS_RO_COMPAT_FEATURE(&Vcb->sb, EXT4_FEATURE_RO_COMPAT_HUGE_FILE);
@@ -2665,13 +2663,15 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
         if (Vcb->IsExt3fs || Vcb->IsExt4fs) {
             Ext2RecoverJournal(IrpContext, Vcb);
             if (IsFlagOn(Vcb->Flags, VCB_JOURNAL_RECOVER)) {
-                SetLongFlag(Vcb->Flags, VCB_READ_ONLY);
+                SetLongFlag(Vcb->Flags, VCB_RO_COMPAT_READ_ONLY | VCB_READ_ONLY);
             }
-            /* finish unfinished deletes left in the orphan list */
-            Ext2ProcessOrphanList(IrpContext, Vcb);
+            if (!IsVcbReadOnly(Vcb)) {
+                /* finish unfinished deletes left in the orphan list */
+                Ext2ProcessOrphanList(IrpContext, Vcb);
 
-            /* Start kjournald for async journal commits */
-            Ext2StartKjournald(Vcb);
+                /* Start kjournald for async journal commits */
+                Ext2StartKjournald(Vcb);
+            }
         }
 
         /* Now allocating the mcb for root ... */
@@ -2733,6 +2733,20 @@ Ext2InitializeVcb( IN PEXT2_IRP_CONTEXT IrpContext,
     } __finally {
 
         if (!NT_SUCCESS(Status)) {
+
+            if (Vcb->sbi.s_journal) {
+                journal_t *journal = Vcb->sbi.s_journal;
+                PEXT2_MCB  jcb = (PEXT2_MCB)Vcb->sbi.s_journal_mcb;
+
+                Ext2StopKjournald(Vcb);
+                Ext2JournalFlushPending(Vcb);
+                Vcb->sbi.s_journal = NULL;
+                Vcb->sbi.s_journal_mcb = NULL;
+                journal->j_inode = NULL;
+                jbd2_journal_destroy(journal);
+                if (jcb)
+                    Ext2FreeMcb(Vcb, jcb);
+            }
 
             if (Vcb->McbTree) {
                 Ext2FreeMcb(Vcb, Vcb->McbTree);
@@ -2813,26 +2827,19 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
 
     DEBUG(DL_FUN, ("Ext2DestroyVcb ...\n"));
 
-    if (Vcb->Volume) {
-        Ext2TearDownStream(Vcb);
-    }
-    ASSERT(NULL == Vcb->Volume);
-
-    FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
-    Ext2ListExtents(&Vcb->Extents);
-    FsRtlUninitializeLargeMcb(&(Vcb->Extents));
-
-    Ext2CleanupAllMcbs(Vcb);
-
     if (Vcb->sbi.s_journal) {
         journal_t *journal = Vcb->sbi.s_journal;
         PEXT2_MCB  jcb = (PEXT2_MCB)Vcb->sbi.s_journal_mcb;
 
-        /* Stop kjournald before flushing */
+        /* Stop kjournald and commit pending handles while Vcb->Volume is alive */
         Ext2StopKjournald(Vcb);
-
-        /* Commit any deferred pending journal before tearing down. */
         Ext2JournalFlushPending(Vcb);
+
+        if (!IsVcbReadOnly(Vcb) && Vcb->SuperBlock &&
+            IsFlagOn(Vcb->SuperBlock->s_feature_incompat, EXT3_FEATURE_INCOMPAT_RECOVER)) {
+            ClearLongFlag(Vcb->SuperBlock->s_feature_incompat, EXT3_FEATURE_INCOMPAT_RECOVER);
+            Ext2SaveSuper(NULL, Vcb);
+        }
 
         Vcb->sbi.s_journal = NULL;
         Vcb->sbi.s_journal_mcb = NULL;
@@ -2844,7 +2851,17 @@ Ext2DestroyVcb (IN PEXT2_VCB Vcb)
             Ext2FreeMcb(Vcb, jcb);
     }
 
+    Ext2CleanupAllMcbs(Vcb);
     Ext2DropBH(Vcb);
+
+    if (Vcb->Volume) {
+        Ext2TearDownStream(Vcb);
+    }
+    ASSERT(NULL == Vcb->Volume);
+
+    FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
+    Ext2ListExtents(&Vcb->Extents);
+    FsRtlUninitializeLargeMcb(&(Vcb->Extents));
 
     if (Vcb->bd.bd_bh_cache)
         kmem_cache_destroy(Vcb->bd.bd_bh_cache);

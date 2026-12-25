@@ -28,9 +28,9 @@
 
 #if EXT2_DEBUG
 #if _X86_
-#define DbgBreak()      __asm int 3
+#define DbgBreak()      do { if (KD_DEBUGGER_ENABLED && !KD_DEBUGGER_NOT_PRESENT) { __asm int 3 } } while (0)
 #else
-#define DbgBreak()      KdBreakPoint()
+#define DbgBreak()      do { if (KD_DEBUGGER_ENABLED && !KD_DEBUGGER_NOT_PRESENT) KdBreakPoint(); } while (0)
 #endif
 #else
 #define DbgBreak()
@@ -760,6 +760,10 @@ typedef struct _EXT2_VCB {
      * merged here instead of being committed synchronously.
      * Flushed by kjournald thread or Ext2JournalFlushPending. */
     void                        *PendingJournalHandle;
+
+    /* Held from claiming the pending handle until its buffers are
+     * released, so a flush/purge can wait for an in-flight commit. */
+    KMUTEX                      CommitMutex;
 
     /* kjournald: dedicated journal commit thread per volume.
      * Commits the pending handle every CommitIntervalSeconds (default 10s)
@@ -2667,6 +2671,13 @@ Ext2StopKjournald(PEXT2_VCB Vcb);
 
 NTSTATUS
 Ext2JournalForceCommit(PEXT2_VCB Vcb);
+
+VOID
+Ext2DirtyMetadata(
+    PEXT2_IRP_CONTEXT   IrpContext,
+    PEXT2_VCB           Vcb,
+    struct buffer_head *bh
+);
 
 
 PEXT2_IRP_CONTEXT

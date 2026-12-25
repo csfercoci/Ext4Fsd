@@ -651,6 +651,8 @@ NTSTATUS Ext2AddDotEntries(struct ext2_icb *icb, struct inode *dir,
 
     bh = ext3_append(icb, inode, &block, &rc);
     if (!bh) {
+        if (rc == 0)
+            rc = -ENOSPC;
         goto errorout;
     }
 
@@ -673,7 +675,7 @@ NTSTATUS Ext2AddDotEntries(struct ext2_icb *icb, struct inode *dir,
         initialize_dirent_tail(t, blocksize);
     }
     ext4_dirent_csum_set(inode, (struct ext4_dir_entry *)bh->b_data);
-    set_buffer_dirty(bh);
+    Ext2DirtyMetadata(icb, (PEXT2_VCB)inode->i_sb->s_priv, bh);
     ext3_mark_inode_dirty(icb, inode);
 
 errorout:

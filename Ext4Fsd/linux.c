@@ -719,7 +719,11 @@ int submit_bh_pin(int rw, struct buffer_head *bh)
     LARGE_INTEGER        Offset;
 
     ASSERT(Vcb->Identifier.Type == EXT2VCB);
-    ASSERT(bh->b_data && bh->b_bcb);
+
+    if (!bh->b_bcb)
+        return submit_bh_mdl(rw, bh);
+
+    ASSERT(bh->b_data);
 
     if (rw == WRITE) {
 
@@ -886,7 +890,7 @@ int sync_dirty_buffer(struct buffer_head *bh)
 {
     int ret = 0;
 
-    ASSERT(atomic_read(&bh->b_count) <= 1);
+    ASSERT(atomic_read(&bh->b_count) >= 1);
     lock_buffer(bh);
     if (test_clear_buffer_dirty(bh)) {
         get_bh(bh);

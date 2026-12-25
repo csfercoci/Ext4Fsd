@@ -31,3 +31,8 @@ cmd /c "call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary
 - `agent_docs/conventions.md` — code style, endianness/type gotchas, tooling noise to ignore
 - `docs/journaling.md` — kjournald, commit barriers, buffer pinning, orphan list
 - `docs/testing.md` — VM test harness and workflows
+
+## Test VM (`Win10-Ext4Fsd-Test`)
+
+- **VMX:** `C:\vmware\Win10-Ext4Fsd-Test\Win10-Ext4Fsd-Test.vmx` (unencrypted)
+- **Guest credentials:** `tester` / `ext4test` (Admin; auto-logon enabled)

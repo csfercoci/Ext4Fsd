@@ -30,7 +30,7 @@ extern PEXT2_GLOBAL Ext2Global;
  * The buffer is logically owned by the caller; the helper does not change
  * its refcount or release it.
  */
-static inline void
+VOID
 Ext2DirtyMetadata(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
                   struct buffer_head *bh)
 {
@@ -1078,6 +1078,7 @@ Again:
         set_buffer_uptodate(bh);
         gd->bg_flags &= cpu_to_le16(~EXT4_BG_BLOCK_UNINIT);
         ext4_block_bitmap_csum_set(sb, Group, gd, bh);
+        Ext2DirtyMetadata(IrpContext, Vcb, bh);
         Ext2SaveGroup(IrpContext, Vcb, Group);
     } else {
         bh = sb_getblk(sb, bitmap_blk);
@@ -1101,9 +1102,9 @@ Again:
 
         if (Group == Vcb->sbi.s_groups_count - 1) {
 
-            Length = (ULONG)(TOTAL_BLOCKS % BLOCKS_PER_GROUP);
+            Length = (ULONG)((TOTAL_BLOCKS - EXT2_FIRST_DATA_BLOCK) % BLOCKS_PER_GROUP);
 
-            /* s_blocks_count is integer multiple of s_blocks_per_group */
+            /* remaining blocks are integer multiple of s_blocks_per_group */
             if (Length == 0) {
                 Length = BLOCKS_PER_GROUP;
             }
@@ -1173,11 +1174,33 @@ Again:
 
     if (Index < Length) {
 
+        /* validate the new allocated block number before mutating bitmap/counters */
+        *Block = Index + EXT2_FIRST_DATA_BLOCK + Group * BLOCKS_PER_GROUP;
+        if (*Block >= TOTAL_BLOCKS || *Block + *Number > TOTAL_BLOCKS) {
+            DbgBreak();
+            *Block = 0;
+            dwHint = 0;
+            Group = (Group + 1) % Vcb->sbi.s_groups_count;
+            if (Group != GroupHint) {
+                goto Again;
+            }
+            goto errorout;
+        }
+
+        if (ext4_block_bitmap(sb, gd) == *Block ||
+            ext4_inode_bitmap(sb, gd) == *Block ||
+            ext4_inode_table(sb,  gd)  == *Block ) {
+            DbgBreak();
+            RtlSetBits(&BlockBitmap, Index, 1);
+            ext4_block_bitmap_csum_set(sb, Group, gd, bh);
+            Ext2DirtyMetadata(IrpContext, Vcb, bh);
+            *Block = 0;
+            dwHint = Index + 1;
+            goto Again;
+        }
+
         /* mark block bits as allocated */
         RtlSetBits(&BlockBitmap, Index, *Number);
-
-        /* set block bitmap dirty in cache */
-        mark_buffer_dirty(bh);
 
         /* update group description */
         {
@@ -1200,23 +1223,8 @@ Again:
             Ext2SaveSuper(IrpContext, Vcb);
         }
         ext4_block_bitmap_csum_set(sb, Group, gd, bh);
+        Ext2DirtyMetadata(IrpContext, Vcb, bh);
         Ext2SaveGroup(IrpContext, Vcb, Group);
-
-        /* validate the new allocated block number */
-        *Block = Index + EXT2_FIRST_DATA_BLOCK + Group * BLOCKS_PER_GROUP;
-        if (*Block >= TOTAL_BLOCKS || *Block + *Number > TOTAL_BLOCKS) {
-            DbgBreak();
-            dwHint = 0;
-            goto Again;
-        }
-
-        if (ext4_block_bitmap(sb, gd) == *Block ||
-            ext4_inode_bitmap(sb, gd) == *Block ||
-            ext4_inode_table(sb,  gd)  == *Block ) {
-            DbgBreak();
-            dwHint = 0;
-            goto Again;
-        }
 
         /* Always remove dirty MCB to prevent Volume's lazy writing.
            Metadata blocks will be re-added during modifications.*/
@@ -1255,14 +1263,10 @@ Ext2FreeBlock(
     struct super_block     *sb = &Vcb->sb;
     PEXT2_GROUP_DESC        gd;
     struct buffer_head     *gb = NULL;
-    struct buffer_head      bh;
+    struct buffer_head     *bh = NULL;
     ext4_fsblk_t            bitmap_blk;
 
     RTL_BITMAP      BlockBitmap;
-    LARGE_INTEGER   Offset;
-
-    PBCB            BitmapBcb;
-    PVOID           BitmapCache;
 
     ULONG           Group;
     ULONG           Index;
@@ -1280,6 +1284,9 @@ Ext2FreeBlock(
     Index = (Block - EXT2_FIRST_DATA_BLOCK) % BLOCKS_PER_GROUP;
 
 Again:
+
+    if (bh)
+        fini_bh(&bh);
 
     if (gb)
         fini_bh(&gb);
@@ -1308,15 +1315,11 @@ Again:
             goto errorout;
         }
 
-        /* get bitmap block offset and length */
-        Offset.QuadPart = bitmap_blk;
-        Offset.QuadPart = Offset.QuadPart << BLOCK_BITS;
-
         if (Group == Vcb->sbi.s_groups_count - 1) {
 
-            Length = (ULONG)(TOTAL_BLOCKS % BLOCKS_PER_GROUP);
+            Length = (ULONG)((TOTAL_BLOCKS - EXT2_FIRST_DATA_BLOCK) % BLOCKS_PER_GROUP);
 
-            /* s_blocks_count is integer multiple of s_blocks_per_group */
+            /* remaining blocks are integer multiple of s_blocks_per_group */
             if (Length == 0) {
                 Length = BLOCKS_PER_GROUP;
             }
@@ -1325,23 +1328,24 @@ Again:
             Length = BLOCKS_PER_GROUP;
         }
 
-        /* read and initialize bitmap */
-        if (!CcPinRead( Vcb->Volume,
-                        &Offset,
-                        Vcb->BlockSize,
-                        PIN_WAIT,
-                        &BitmapBcb,
-                        &BitmapCache ) ) {
-
-            DEBUG(DL_ERR, ("Ext2FreeBlock: failed to PinLock bitmap block %xh.\n",
+        bh = sb_getblk(sb, bitmap_blk);
+        if (!bh) {
+            DEBUG(DL_ERR, ("Ext2FreeBlock: failed to getblk bitmap block %xh.\n",
                            bitmap_blk));
-            Status = STATUS_CANT_WAIT;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
             DbgBreak();
             goto errorout;
         }
+        if (!buffer_uptodate(bh)) {
+            int err = bh_submit_read(bh);
+            if (err < 0) {
+                Status = Ext2WinntError(err);
+                goto errorout;
+            }
+        }
 
         /* clear usused bits */
-        RtlInitializeBitMap(&BlockBitmap, BitmapCache, Length);
+        RtlInitializeBitMap(&BlockBitmap, (PULONG)bh->b_data, Length);
         Count = min(Length - Index, Number);
         RtlClearBits(&BlockBitmap, Index, Count);
 
@@ -1365,15 +1369,8 @@ Again:
             Ext2SaveSuper(IrpContext, Vcb);
         }
 
-        bh.b_data = BitmapCache;
-        ext4_block_bitmap_csum_set(sb, Group, gd, &bh);
-
-        /* indict the cache range is dirty */
-        CcSetDirtyPinnedData(BitmapBcb, NULL );
-        Ext2AddVcbExtent(Vcb, Offset.QuadPart, (LONGLONG)Vcb->BlockSize);
-        CcUnpinData(BitmapBcb);
-        BitmapBcb = NULL;
-        BitmapCache = NULL;
+        ext4_block_bitmap_csum_set(sb, Group, gd, bh);
+        Ext2DirtyMetadata(IrpContext, Vcb, bh);
         Ext2SaveGroup(IrpContext, Vcb, Group);
 
         /* record revoke for each freed block so log replay does not
@@ -1410,6 +1407,9 @@ Again:
     Status = STATUS_SUCCESS;
 
 errorout:
+
+    if (bh)
+        fini_bh(&bh);
 
     if (gb)
         fini_bh(&gb);
@@ -1751,6 +1751,7 @@ repeat:
                     free = ext4_init_block_bitmap(sb, block_bitmap_bh, Group, gd);
                     ext4_block_bitmap_csum_set(sb, Group, gd, block_bitmap_bh);
                     set_buffer_uptodate(block_bitmap_bh);
+                    Ext2DirtyMetadata(IrpContext, Vcb, block_bitmap_bh);
                     brelse(block_bitmap_bh);
                     gd->bg_flags &= cpu_to_le16(~EXT4_BG_BLOCK_UNINIT);
                     ext4_free_blks_set(sb, gd, free);
@@ -1766,6 +1767,7 @@ repeat:
             ext4_used_dirs_set(sb, gd, ext4_used_dirs_count(sb, gd) + 1);
         }
         ext4_inode_bitmap_csum_set(sb, Group, gd, bh, EXT4_INODES_PER_GROUP(sb) / 8);
+        Ext2DirtyMetadata(IrpContext, Vcb, bh);
         Ext2SaveGroup(IrpContext, Vcb, Group);
         Ext2UpdateVcbStat(IrpContext, Vcb);
         Status = STATUS_SUCCESS;
@@ -1916,6 +1918,7 @@ Ext2FreeInode(
                                ext4_used_dirs_count(sb, gd) - 1);
         }
         ext4_inode_bitmap_csum_set(sb, Group, gd, bh, EXT4_INODES_PER_GROUP(sb) / 8);
+        Ext2DirtyMetadata(IrpContext, Vcb, bh);
         Ext2SaveGroup(IrpContext, Vcb, Group);
         Ext2UpdateVcbStat(IrpContext, Vcb);
         Status = STATUS_SUCCESS;
@@ -2045,7 +2048,8 @@ Ext2SetFileType (
             __leave;
 
         ext3_set_de_type(inode->i_sb, de, mode);
-        mark_buffer_dirty(bh);
+        ext4_dirent_csum_set(dir, (struct ext4_dir_entry *)bh->b_data);
+        Ext2DirtyMetadata(IrpContext, Vcb, bh);
 
         if (S_ISDIR(inode->i_mode) == S_ISDIR(mode)) {
         } else if (S_ISDIR(inode->i_mode)) {

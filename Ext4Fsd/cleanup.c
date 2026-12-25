@@ -180,10 +180,11 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
 
             /*
              * Inode was deferred from write.c — save now before close.
+             * Keep FCB_ALLOC_IN_WRITE set until OpenHandleCount hits 0 so
+             * excess preallocated blocks are truncated below.
              */
             if (IsFlagOn(Fcb->Flags, FCB_ALLOC_IN_WRITE)) {
                 Ext2SaveInode(IrpContext, Vcb, Fcb->Inode);
-                ClearFlag(Fcb->Flags, FCB_ALLOC_IN_WRITE);
             }
 
             FsRtlCheckOplock( &Fcb->Oplock,
@@ -236,6 +237,7 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
             }
 
             if (Fcb->OpenHandleCount == 0 && FlagOn(Fcb->Flags, FCB_ALLOC_IN_CREATE |
+                                                                FCB_ALLOC_IN_WRITE |
                                                                 FCB_ALLOC_IN_SETINFO) ){
 
                 if (FlagOn(Fcb->Flags, FCB_ALLOC_IN_SETINFO)) {
@@ -255,7 +257,7 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
                     }
                 }
 
-                if (FlagOn(Fcb->Flags, FCB_ALLOC_IN_CREATE)) {
+                if (FlagOn(Fcb->Flags, FCB_ALLOC_IN_CREATE | FCB_ALLOC_IN_WRITE)) {
 
                     LARGE_INTEGER Size;
 
@@ -267,7 +269,9 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
                                                     (ULONGLONG)BLOCK_SIZE);
                     if (!IsFlagOn(Fcb->Flags, FCB_DELETE_PENDING)) {
 
-                        Ext2TruncateFile(IrpContext, Vcb, Fcb->Mcb, &Size);
+                        if (Fcb->Header.AllocationSize.QuadPart > Size.QuadPart) {
+                            Ext2TruncateFile(IrpContext, Vcb, Fcb->Mcb, &Size);
+                        }
                         Fcb->Header.AllocationSize = Size;
                         Fcb->Header.FileSize.QuadPart = Mcb->Inode.i_size;
                         if (Fcb->Header.ValidDataLength.QuadPart > Fcb->Header.FileSize.QuadPart)
@@ -280,6 +284,8 @@ Ext2Cleanup (IN PEXT2_IRP_CONTEXT IrpContext)
                     ClearLongFlag(Fcb->Flags, FCB_ALLOC_IN_CREATE|FCB_ALLOC_IN_WRITE|FCB_ALLOC_IN_SETINFO);
                     ExReleaseResourceLite(&Fcb->PagingIoResource);
                     FcbPagingIoResourceAcquired = FALSE;
+                } else {
+                    ClearLongFlag(Fcb->Flags, FCB_ALLOC_IN_SETINFO);
                 }
             }
         }

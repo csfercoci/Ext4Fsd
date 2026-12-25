@@ -360,15 +360,22 @@ struct buffer_head *ext3_append(struct ext2_icb *icb, struct inode *inode,
     *block = (ext3_lblk_t)(inode->i_size >> inode->i_sb->s_blocksize_bits);
     dcb->Header.AllocationSize.QuadPart += dcb->Vcb->BlockSize;
     status = Ext2ExpandFile(icb, dcb->Vcb, mcb, &(dcb->Header.AllocationSize));
-    if (NT_SUCCESS(status)) {
-
-        /* update Dcb */
-        dcb->Header.ValidDataLength = dcb->Header.FileSize = dcb->Header.AllocationSize;
-        mcb->Inode.i_size = dcb->Header.AllocationSize.QuadPart;
-
-        /* save parent directory's inode */
-        Ext2SaveInode(icb, dcb->Vcb, inode);
+    if (!NT_SUCCESS(status)) {
+        dcb->Header.AllocationSize.QuadPart -= dcb->Vcb->BlockSize;
+        if (err) {
+            *err = Ext2LinuxError(status);
+            if (*err == 0)
+                *err = -ENOSPC;
+        }
+        return NULL;
     }
+
+    /* update Dcb */
+    dcb->Header.ValidDataLength = dcb->Header.FileSize = dcb->Header.AllocationSize;
+    mcb->Inode.i_size = dcb->Header.AllocationSize.QuadPart;
+
+    /* save parent directory's inode */
+    Ext2SaveInode(icb, dcb->Vcb, inode);
 
     return ext3_bread(icb, inode, *block, err);
 }
@@ -546,7 +553,7 @@ int add_dirent_to_buf(struct ext2_icb *icb, struct dentry *dentry,
     dir->i_version++;
     ext4_dirent_csum_set(dir, (struct ext4_dir_entry *)bh->b_data);
     ext3_mark_inode_dirty(icb, dir);
-    set_buffer_dirty(bh);
+    Ext2DirtyMetadata(icb, (PEXT2_VCB)dir->i_sb->s_priv, bh);
     __brelse(bh);
     return 0;
 }
@@ -2076,7 +2083,7 @@ int ext3_delete_entry(struct ext2_icb *icb, struct inode *dir,
             dir->i_version++;
             /* ext3_journal_dirty_metadata(handle, bh); */
             ext4_dirent_csum_set(dir, (struct ext4_dir_entry *)bh->b_data);
-            set_buffer_dirty(bh);
+            Ext2DirtyMetadata(icb, (PEXT2_VCB)dir->i_sb->s_priv, bh);
             return 0;
         }
         i += ext3_rec_len_from_disk(de->rec_len);

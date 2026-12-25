@@ -52,44 +52,147 @@ static int journal_wait_for_writes(struct buffer_head **bufs, int nbufs)
     return err;
 }
 
+static int journal_write_phys_sync(PEXT2_VCB Vcb, unsigned long long phys_blk,
+                                   int blocksize, const void *src, void *bounce)
+{
+    NTSTATUS status;
+
+    if (!Vcb || !bounce || IsVcbReadOnly(Vcb))
+        return 0;
+
+    RtlCopyMemory(bounce, src, (SIZE_T)blocksize);
+    status = Ext2WriteSync(Vcb, phys_blk * (ULONGLONG)blocksize, (ULONG)blocksize, bounce);
+    if (!NT_SUCCESS(status))
+        return -EIO;
+    return 0;
+}
+
+static void journal_set_desc_csum(journal_t *j, struct buffer_head *bh)
+{
+    struct jbd2_journal_block_tail *tail;
+    __u32 csum;
+
+    if (!jbd2_journal_has_csum_v2or3(j))
+        return;
+
+    tail = (struct jbd2_journal_block_tail *)(bh->b_data + j->j_blocksize -
+            sizeof(struct jbd2_journal_block_tail));
+    tail->t_checksum = 0;
+    csum = jbd2_chksum(j, j->j_csum_seed, bh->b_data, j->j_blocksize);
+    tail->t_checksum = cpu_to_be32(csum);
+}
+
+static void journal_set_tag_csum(journal_t *journal, void *tag_raw,
+                                 const void *data, __u32 sequence)
+{
+    __u32 csum32;
+    __be32 seq;
+
+    if (!jbd2_journal_has_csum_v2or3(journal))
+        return;
+
+    seq = cpu_to_be32(sequence);
+    csum32 = jbd2_chksum(journal, journal->j_csum_seed, (__u8 *)&seq, sizeof(seq));
+    csum32 = jbd2_chksum(journal, csum32, data, journal->j_blocksize);
+
+    if (jbd2_has_feature_csum3(journal)) {
+        journal_block_tag3_t *tag3 = (journal_block_tag3_t *)tag_raw;
+        tag3->t_checksum = cpu_to_be32(csum32);
+    } else {
+        journal_block_tag_t *tag = (journal_block_tag_t *)tag_raw;
+        tag->t_checksum = cpu_to_be16((__u16)csum32);
+    }
+}
+
+static void journal_ensure_recover_flag(PEXT2_VCB Vcb)
+{
+    PUCHAR sb_bounce;
+    ULONG io_len;
+    ULONGLONG lba;
+
+    if (!Vcb || !Vcb->SuperBlock || IsVcbReadOnly(Vcb))
+        return;
+
+    if (IsFlagOn(Vcb->SuperBlock->s_feature_incompat, EXT3_FEATURE_INCOMPAT_RECOVER))
+        return;
+
+    SetLongFlag(Vcb->SuperBlock->s_feature_incompat, EXT3_FEATURE_INCOMPAT_RECOVER);
+    Ext2SaveSuper(NULL, Vcb);
+
+    /* Persist superblock immediately so a hard reset triggers journal replay */
+    lba = ((ULONGLONG)SUPER_BLOCK_OFFSET) & (~((ULONGLONG)SECTOR_SIZE - 1));
+    io_len = (ULONG)((SUPER_BLOCK_OFFSET - lba) + sizeof(EXT2_SUPER_BLOCK) + SECTOR_SIZE - 1) &
+             (~((ULONG)SECTOR_SIZE - 1));
+    sb_bounce = (PUCHAR)Ext2AllocatePool(NonPagedPool, io_len, 'BS2E');
+    if (sb_bounce) {
+        if (NT_SUCCESS(Ext2ReadSync(Vcb, lba, io_len, sb_bounce, FALSE))) {
+            RtlCopyMemory(sb_bounce + (SUPER_BLOCK_OFFSET - lba),
+                          Vcb->SuperBlock, sizeof(EXT2_SUPER_BLOCK));
+            (void)Ext2WriteSync(Vcb, lba, io_len, sb_bounce);
+        }
+        Ext2FreePool(sb_bounce, 'BS2E');
+    }
+}
+
 /*
  * Minimal NT-native journal commit: write dirty buffers to journal,
- * wait for I/O, then write to home locations.
- *
- * Journal layout per transaction (standard JBD2 format):
- *   [descriptor] [data block 0] [data block 1] ... [commit block]
- *
- * Descriptor block contains block tags mapping data blocks to home locations.
- * Data blocks contain copies of modified metadata buffers.
- * Commit block marks the transaction as complete.
- *
- * After commit block is on disk, the data is crash-safe.
+ * flush disk cache barrier, write commit block, flush barrier, then
+ * write originals to home locations and advance journal tail.
  */
 static int journal_commit_sync(struct ext4_handle *eh)
 {
     journal_t                  *journal = eh->journal;
+    PEXT2_VCB                  Vcb = eh->sb ? (PEXT2_VCB)eh->sb->s_priv : NULL;
     int                        blocksize = journal->j_blocksize;
     unsigned long              head, first, last;
     unsigned long              transaction_start;
     int                        i, err = 0;
-    unsigned long long         desc_phys, commit_phys;
+    unsigned long long         desc_phys[16];
+    unsigned long long         commit_phys;
     unsigned long long         data_phys[MAX_HANDLE_BUFFERS];
     unsigned long long         revoke_phys[8];
+    unsigned char              escaped[MAX_HANDLE_BUFFERS];
+    void                       *data_snapshots[MAX_HANDLE_BUFFERS];
     struct buffer_head         *jbh;
-    struct buffer_head         *wbufs[MAX_HANDLE_BUFFERS + 16]; /* desc + data + revoke + commit */
+    struct buffer_head         *wbufs[MAX_HANDLE_BUFFERS + 32];
     int                        nwbufs = 0;
     int                        nblocks;
+    int                        ndesc_blocks = 0;
     int                        nrev_blocks = 0;
+    int                        tag_bytes;
+    int                        descr_csum_size;
+    int                        tags_per_block;
     int                        revoke_entry_sz;
     int                        revoke_per_block;
     struct buffer_head         *home_bufs[MAX_HANDLE_BUFFERS];
     int                        nhome = 0;
+    void                       *bounce = NULL;
 
     if (eh->nbuffers == 0 && eh->nrevoked == 0)
         return 0;
 
+    RtlZeroMemory(data_snapshots, sizeof(data_snapshots));
+    RtlZeroMemory(escaped, sizeof(escaped));
+
+    descr_csum_size = jbd2_journal_has_csum_v2or3(journal)
+                        ? (int)sizeof(struct jbd2_journal_block_tail) : 0;
+    tag_bytes = (int)journal_tag_bytes(journal);
+    if (tag_bytes <= 0)
+        tag_bytes = (int)sizeof(journal_block_tag_t);
+    tags_per_block = (blocksize - (int)sizeof(journal_header_t) - descr_csum_size) / tag_bytes;
+    if (tags_per_block <= 0)
+        return -EINVAL;
+
+    if (eh->nbuffers > 0) {
+        ndesc_blocks = (eh->nbuffers + tags_per_block - 1) / tags_per_block;
+        if (ndesc_blocks > (int)(sizeof(desc_phys) / sizeof(desc_phys[0])))
+            return -ENOSPC;
+    }
+
     revoke_entry_sz = jbd2_has_feature_64bit(journal) ? 8 : 4;
-    revoke_per_block = (blocksize - sizeof(jbd2_journal_revoke_header_t)) / revoke_entry_sz;
+    revoke_per_block = (blocksize - (int)sizeof(jbd2_journal_revoke_header_t) - descr_csum_size) / revoke_entry_sz;
+    if (revoke_per_block <= 0)
+        return -EINVAL;
     if (eh->nrevoked > 0) {
         nrev_blocks = (eh->nrevoked + revoke_per_block - 1) / revoke_per_block;
         if (nrev_blocks > (int)(sizeof(revoke_phys)/sizeof(revoke_phys[0]))) {
@@ -97,43 +200,75 @@ static int journal_commit_sync(struct ext4_handle *eh)
         }
     }
 
+    bounce = Ext2AllocatePool(NonPagedPool, (ULONG)blocksize, 'BJ2E');
+    if (!bounce)
+        return -ENOMEM;
+
     mutex_lock(&journal->j_checkpoint_mutex);
+
+    journal_ensure_recover_flag(Vcb);
 
     head = journal->j_head;
     transaction_start = head;
     first = journal->j_first;
     last = journal->j_last;
-    nblocks = 1 + eh->nbuffers + nrev_blocks + 1; /* descriptor + data + revoke + commit */
+    nblocks = ndesc_blocks + eh->nbuffers + nrev_blocks + 1; /* desc(s) + data + revoke + commit */
     if (nblocks > (int)(journal->j_free)) {
         mutex_unlock(&journal->j_checkpoint_mutex);
+        Ext2FreePool(bounce, 'BJ2E');
         return -ENOSPC;
     }
 
-    /* --- Phase 0: Pre-compute all logical → physical mappings --- */
+    /* --- Phase 0: Pre-compute all logical -> physical mappings & snapshot data --- */
 
-    /* descriptor block bmap */
     {
-        unsigned long logical_block = head;
+        int d;
+        int buf_idx = 0;
 
-        head++;
-        if (head == last)
-            head = first;
+        for (d = 0; d < ndesc_blocks; d++) {
+            unsigned long logical_block = head;
+            int n_this = eh->nbuffers - buf_idx;
+            int k;
 
-        err = jbd2_journal_bmap(journal, logical_block, &desc_phys);
-        if (err)
-            goto out_release;
+            if (n_this > tags_per_block)
+                n_this = tags_per_block;
+
+            head++;
+            if (head == last)
+                head = first;
+
+            err = jbd2_journal_bmap(journal, logical_block, &desc_phys[d]);
+            if (err)
+                goto out_release;
+
+            for (k = 0; k < n_this; k++) {
+                logical_block = head;
+                head++;
+                if (head == last)
+                    head = first;
+
+                err = jbd2_journal_bmap(journal, logical_block, &data_phys[buf_idx + k]);
+                if (err)
+                    goto out_release;
+            }
+            buf_idx += n_this;
+        }
     }
 
     for (i = 0; i < eh->nbuffers; i++) {
-        unsigned long logical_block = head;
-
-        head++;
-        if (head == last)
-            head = first;
-
-        err = jbd2_journal_bmap(journal, logical_block, &data_phys[i]);
-        if (err)
+        struct buffer_head *bh = eh->buffers[i];
+        void *snap = Ext2AllocatePool(NonPagedPool, (ULONG)blocksize, 'SJ2E');
+        if (!snap) {
+            err = -ENOMEM;
             goto out_release;
+        }
+        RtlCopyMemory(snap, bh->b_data, (SIZE_T)blocksize);
+        if (*((__be32 *)snap) == cpu_to_be32(JBD2_MAGIC_NUMBER)) {
+            *((__be32 *)snap) = 0;
+            escaped[i] = 1;
+        }
+        data_snapshots[i] = snap;
+        home_bufs[nhome++] = bh;
     }
 
     /* revoke descriptor block bmap(s) */
@@ -162,67 +297,102 @@ static int journal_commit_sync(struct ext4_handle *eh)
             goto out_release;
     }
 
-    /* --- Phase 1: Write descriptor block (standard JBD2: descriptor first) --- */
+    /* --- Phase 1 & 2: Write descriptor block(s) and journal data blocks --- */
 
     {
-        journal_header_t *header;
-        char *tag_ptr;
+        int d;
+        int buf_idx = 0;
 
-        jbh = sb_getblk_zero(eh->sb, (sector_t)desc_phys);
-        if (!jbh) {
-            err = -ENOMEM;
-            goto out_release;
+        for (d = 0; d < ndesc_blocks; d++) {
+            journal_header_t *header;
+            char *tag_ptr;
+            int n_this = eh->nbuffers - buf_idx;
+            int k;
+
+            if (n_this > tags_per_block)
+                n_this = tags_per_block;
+
+            jbh = sb_getblk_zero(eh->sb, (sector_t)desc_phys[d]);
+            if (!jbh) {
+                err = -ENOMEM;
+                goto out_wait_journal;
+            }
+            RtlZeroMemory(jbh->b_data, (SIZE_T)blocksize);
+
+            header = (journal_header_t *)jbh->b_data;
+            header->h_magic = cpu_to_be32(JBD2_MAGIC_NUMBER);
+            header->h_blocktype = cpu_to_be32(JBD2_DESCRIPTOR_BLOCK);
+            header->h_sequence = cpu_to_be32(journal->j_transaction_sequence);
+
+            tag_ptr = jbh->b_data + sizeof(journal_header_t);
+
+            for (k = 0; k < n_this; k++) {
+                int idx = buf_idx + k;
+                struct buffer_head *bh = eh->buffers[idx];
+                __u32 tflags = JBD2_FLAG_SAME_UUID;
+
+                if (escaped[idx])
+                    tflags |= JBD2_FLAG_ESCAPE;
+                if (k == n_this - 1)
+                    tflags |= JBD2_FLAG_LAST_TAG;
+
+                RtlZeroMemory(tag_ptr, (SIZE_T)tag_bytes);
+                if (jbd2_has_feature_csum3(journal)) {
+                    journal_block_tag3_t *tag3 = (journal_block_tag3_t *)tag_ptr;
+                    tag3->t_blocknr = cpu_to_be32((__u32)(bh->b_blocknr & 0xFFFFFFFF));
+                    tag3->t_flags = cpu_to_be32(tflags);
+                    tag3->t_blocknr_high = cpu_to_be32((__u32)(bh->b_blocknr >> 32));
+                } else {
+                    journal_block_tag_t *tag = (journal_block_tag_t *)tag_ptr;
+                    tag->t_blocknr = cpu_to_be32((__u32)(bh->b_blocknr & 0xFFFFFFFF));
+                    tag->t_flags = cpu_to_be16((__u16)tflags);
+                    if (jbd2_has_feature_64bit(journal))
+                        tag->t_blocknr_high = cpu_to_be32((__u32)(bh->b_blocknr >> 32));
+                }
+                journal_set_tag_csum(journal, tag_ptr, data_snapshots[idx],
+                                     journal->j_transaction_sequence);
+                tag_ptr += tag_bytes;
+            }
+
+            journal_set_desc_csum(journal, jbh);
+
+            set_buffer_dirty(jbh);
+            set_buffer_uptodate(jbh);
+            get_bh(jbh);
+            err = submit_bh(WRITE, jbh);
+            wbufs[nwbufs++] = jbh;
+            if (err)
+                goto out_wait_journal;
+
+            err = journal_write_phys_sync(Vcb, desc_phys[d], blocksize, jbh->b_data, bounce);
+            if (err)
+                goto out_wait_journal;
+
+            for (k = 0; k < n_this; k++) {
+                int idx = buf_idx + k;
+
+                jbh = sb_getblk_zero(eh->sb, (sector_t)data_phys[idx]);
+                if (!jbh) {
+                    err = -ENOMEM;
+                    goto out_wait_journal;
+                }
+
+                RtlCopyMemory(jbh->b_data, data_snapshots[idx], (SIZE_T)blocksize);
+                set_buffer_dirty(jbh);
+                set_buffer_uptodate(jbh);
+                get_bh(jbh);
+                err = submit_bh(WRITE, jbh);
+                wbufs[nwbufs++] = jbh;
+                if (err)
+                    goto out_wait_journal;
+
+                err = journal_write_phys_sync(Vcb, data_phys[idx], blocksize, data_snapshots[idx], bounce);
+                if (err)
+                    goto out_wait_journal;
+            }
+
+            buf_idx += n_this;
         }
-
-        header = (journal_header_t *)jbh->b_data;
-        header->h_magic = cpu_to_be32(JBD2_MAGIC_NUMBER);
-        header->h_blocktype = cpu_to_be32(JBD2_DESCRIPTOR_BLOCK);
-        header->h_sequence = cpu_to_be32(journal->j_transaction_sequence);
-
-        tag_ptr = jbh->b_data + sizeof(journal_header_t);
-
-        for (i = 0; i < eh->nbuffers; i++) {
-            struct buffer_head *bh = eh->buffers[i];
-            journal_block_tag_t *tag = (journal_block_tag_t *)tag_ptr;
-
-            tag->t_blocknr = cpu_to_be32((__u32)(bh->b_blocknr & 0xFFFFFFFF));
-            tag->t_flags = cpu_to_be16((i == eh->nbuffers - 1) ? JBD2_FLAG_LAST_TAG : 0);
-            tag->t_blocknr_high = cpu_to_be32((__u32)(bh->b_blocknr >> 32));
-            tag->t_checksum = 0;
-
-            tag_ptr += sizeof(journal_block_tag_t);
-        }
-
-        set_buffer_dirty(jbh);
-        mark_buffer_dirty(jbh);
-        set_buffer_uptodate(jbh);
-        err = submit_bh(WRITE, jbh);
-        wbufs[nwbufs++] = jbh;
-        if (err)
-            goto out_wait_journal;
-    }
-
-    /* --- Phase 2: Write data copies to journal (standard JBD2: after descriptor) --- */
-
-    for (i = 0; i < eh->nbuffers; i++) {
-        struct buffer_head *bh = eh->buffers[i];
-
-        jbh = sb_getblk_zero(eh->sb, (sector_t)data_phys[i]);
-        if (!jbh) {
-            err = -ENOMEM;
-            goto out_release;
-        }
-
-        memcpy(jbh->b_data, bh->b_data, blocksize);
-        set_buffer_dirty(jbh);
-        mark_buffer_dirty(jbh);
-        set_buffer_uptodate(jbh);
-        err = submit_bh(WRITE, jbh);
-        wbufs[nwbufs++] = jbh;
-        if (err)
-            goto out_wait_journal;
-
-        home_bufs[nhome++] = bh;
     }
 
     /* --- Phase 2.5: Write revoke descriptor block(s) --- */
@@ -242,6 +412,7 @@ static int journal_commit_sync(struct ext4_handle *eh)
                 err = -ENOMEM;
                 goto out_wait_journal;
             }
+            RtlZeroMemory(jbh->b_data, (SIZE_T)blocksize);
 
             rhdr = (jbd2_journal_revoke_header_t *)jbh->b_data;
             rhdr->r_header.h_magic = cpu_to_be32(JBD2_MAGIC_NUMBER);
@@ -264,14 +435,20 @@ static int journal_commit_sync(struct ext4_handle *eh)
             }
             rev_idx += n_this;
 
-            rhdr->r_count = cpu_to_be32(sizeof(jbd2_journal_revoke_header_t) +
-                                        n_this * revoke_entry_sz);
+            rhdr->r_count = cpu_to_be32((__u32)(sizeof(jbd2_journal_revoke_header_t) +
+                                        n_this * revoke_entry_sz));
+
+            journal_set_desc_csum(journal, jbh);
 
             set_buffer_dirty(jbh);
-            mark_buffer_dirty(jbh);
             set_buffer_uptodate(jbh);
+            get_bh(jbh);
             err = submit_bh(WRITE, jbh);
             wbufs[nwbufs++] = jbh;
+            if (err)
+                goto out_wait_journal;
+
+            err = journal_write_phys_sync(Vcb, revoke_phys[b], blocksize, jbh->b_data, bounce);
             if (err)
                 goto out_wait_journal;
         }
@@ -290,6 +467,16 @@ static int journal_commit_sync(struct ext4_handle *eh)
     if (err)
         goto out_release;
 
+    if (journal->j_sb_buffer) {
+        err = journal_write_phys_sync(Vcb, (unsigned long long)journal->j_sb_buffer->b_blocknr,
+                                      blocksize, journal->j_sb_buffer->b_data, bounce);
+        if (err)
+            goto out_release;
+    }
+
+    if (Vcb)
+        (void)Ext2FlushDiskCache(Vcb);
+
     /* --- Phase 3: Write commit block --- */
 
     {
@@ -301,6 +488,7 @@ static int journal_commit_sync(struct ext4_handle *eh)
             err = -ENOMEM;
             goto out_release;
         }
+        RtlZeroMemory(jbh->b_data, (SIZE_T)blocksize);
 
         commit = (struct commit_header *)jbh->b_data;
         commit->h_magic = cpu_to_be32(JBD2_MAGIC_NUMBER);
@@ -315,21 +503,33 @@ static int journal_commit_sync(struct ext4_handle *eh)
         commit->h_commit_sec = cpu_to_be64((__u64)(li.QuadPart / 10000000));
         commit->h_commit_nsec = cpu_to_be32((__u32)((li.QuadPart % 10000000) * 100));
 
+        if (jbd2_journal_has_csum_v2or3(journal)) {
+            __u32 csum = jbd2_chksum(journal, journal->j_csum_seed, jbh->b_data, blocksize);
+            commit->h_chksum[0] = cpu_to_be32(csum);
+        }
+
         set_buffer_dirty(jbh);
-        mark_buffer_dirty(jbh);
         set_buffer_uptodate(jbh);
+        get_bh(jbh);
         err = submit_bh(WRITE, jbh);
         wbufs[nwbufs++] = jbh;
         if (err)
             goto out_wait_journal;
+
+        err = journal_write_phys_sync(Vcb, commit_phys, blocksize, jbh->b_data, bounce);
+        if (err)
+            goto out_wait_journal;
     }
 
-    /* --- Phase 4: Wait for commit I/O --- */
+    /* --- Phase 4: Wait for commit I/O + barrier --- */
 
     err = journal_wait_for_writes(wbufs, nwbufs);
     nwbufs = 0;
     if (err)
         goto out_release;
+
+    if (Vcb)
+        (void)Ext2FlushDiskCache(Vcb);
 
     /* --- Phase 5: Update journal head in memory --- */
 
@@ -339,25 +539,46 @@ static int journal_commit_sync(struct ext4_handle *eh)
 
     /* --- Phase 6: Write originals to home locations --- */
 
+    /*
+     * Checkpoint from the cache, never from data_snapshots: a home block may
+     * have been modified again since the snapshot, and writing the old copy
+     * straight to disk would silently undo that newer update.
+     */
     for (i = 0; i < nhome; i++) {
+        IO_STATUS_BLOCK iosb;
+        LARGE_INTEGER offset;
+
         err = sync_dirty_buffer(home_bufs[i]);
         if (err)
             goto out_release;
+        if (!Vcb || IsVcbReadOnly(Vcb))
+            continue;
+        offset.QuadPart = (LONGLONG)home_bufs[i]->b_blocknr * blocksize;
+        CcFlushCache(&Vcb->SectionObject, &offset, (ULONG)blocksize, &iosb);
+        if (!NT_SUCCESS(iosb.Status)) {
+            err = -EIO;
+            goto out_release;
+        }
     }
+
+    if (Vcb)
+        (void)Ext2FlushDiskCache(Vcb);
 
     err = jbd2_journal_update_sb_log_tail(journal,
                                           journal->j_transaction_sequence,
-                                          journal->j_head,
+                                          0,
                                           0);
     if (!err) {
-        /* All home writes flushed → entire committed range is checkpointed.
-         * Reclaim journal log space: advance tail to head, restore j_free. */
         unsigned long freed = journal->j_head - journal->j_tail;
         if (journal->j_head < journal->j_tail)
             freed += journal->j_last - journal->j_first;
         journal->j_free += freed;
         journal->j_tail = journal->j_head;
         journal->j_tail_sequence = journal->j_transaction_sequence;
+        if (journal->j_sb_buffer) {
+            (void)journal_write_phys_sync(Vcb, (unsigned long long)journal->j_sb_buffer->b_blocknr,
+                                          blocksize, journal->j_sb_buffer->b_data, bounce);
+        }
         journal->j_flags |= JBD2_FLUSHED;
     }
 
@@ -368,7 +589,13 @@ out_wait_journal:
         journal_wait_for_writes(wbufs, nwbufs);
 
 out_release:
+    for (i = 0; i < MAX_HANDLE_BUFFERS; i++) {
+        if (data_snapshots[i])
+            Ext2FreePool(data_snapshots[i], 'SJ2E');
+    }
     mutex_unlock(&journal->j_checkpoint_mutex);
+    if (bounce)
+        Ext2FreePool(bounce, 'BJ2E');
     return err;
 }
 
@@ -669,8 +896,10 @@ int __ext4_journal_revoke_block(handle_t *handle, ext4_fsblk_t blocknr)
  * ext4 data=ordered mode.  Without this, a crash after metadata
  * commit could leave metadata pointing to stale/unwritten data.
  *
- * Safe to call from any context (kjournald, overflow path, flush).
- * No filesystem locks required — CcFlushCache is self-synchronizing.
+ * Best effort and non-blocking: callers (kjournald, the overflow path in
+ * Cleanup/Truncate, flush) may already hold an FCB resource, and CcFlushCache
+ * acquires the target FCB's resource.  Waiting here deadlocks two such
+ * threads against each other, so a busy file is skipped.
  */
 static void
 Ext2FlushDirtyData(PEXT2_VCB Vcb)
@@ -681,7 +910,8 @@ Ext2FlushDirtyData(PEXT2_VCB Vcb)
     if (IsVcbReadOnly(Vcb))
         return;
 
-    ExAcquireResourceSharedLite(&Vcb->FcbLock, TRUE);
+    if (!ExAcquireResourceSharedLite(&Vcb->FcbLock, FALSE))
+        return;
 
     for (ListEntry = Vcb->FcbList.Flink;
          ListEntry != &Vcb->FcbList;
@@ -696,7 +926,10 @@ Ext2FlushDirtyData(PEXT2_VCB Vcb)
         if (Fcb->SectionObject.DataSectionObject == NULL)
             continue;
 
+        if (!ExAcquireResourceExclusiveLite(&Fcb->MainResource, FALSE))
+            continue;
         CcFlushCache(&Fcb->SectionObject, NULL, 0, NULL);
+        ExReleaseResourceLite(&Fcb->MainResource);
     }
 
     ExReleaseResourceLite(&Vcb->FcbLock);
@@ -719,6 +952,8 @@ void Ext2JournalFlushPending(PEXT2_VCB Vcb)
     if (!journal)
         return;
 
+    KeWaitForSingleObject(&Vcb->CommitMutex, Executive, KernelMode, FALSE, NULL);
+
     mutex_lock(&journal->j_checkpoint_mutex);
     pending = (struct ext4_handle *)Vcb->PendingJournalHandle;
     if (pending) {
@@ -733,6 +968,8 @@ void Ext2JournalFlushPending(PEXT2_VCB Vcb)
         ext4_handle_release_buffers(pending);
         kfree(pending);
     }
+
+    KeReleaseMutex(&Vcb->CommitMutex, FALSE);
 }
 
 /*
@@ -769,7 +1006,6 @@ Ext2KjournaldThread(PVOID Context)
     PEXT2_VCB Vcb = (PEXT2_VCB)Context;
     journal_t *journal;
     LARGE_INTEGER Timeout;
-    struct ext4_handle *pending;
 
     journal = EXT4_SB(&Vcb->sb)->s_journal;
     if (!journal)
@@ -792,21 +1028,7 @@ Ext2KjournaldThread(PVOID Context)
         if (Vcb->KjournaldStop)
             break;
 
-        /* Swap out the pending handle under lock */
-        mutex_lock(&journal->j_checkpoint_mutex);
-        pending = (struct ext4_handle *)Vcb->PendingJournalHandle;
-        if (pending) {
-            Vcb->PendingJournalHandle = NULL;
-        }
-        mutex_unlock(&journal->j_checkpoint_mutex);
-
-        if (pending) {
-            /* Data=ordered: flush file data before metadata commit */
-            Ext2FlushDirtyData(Vcb);
-            journal_commit_sync(pending);
-            ext4_handle_release_buffers(pending);
-            kfree(pending);
-        }
+        Ext2JournalFlushPending(Vcb);
 
         /* Signal any waiter (fsync/FlushFileBuffers) that commit is done */
         KeSetEvent(&Vcb->KjournaldDone, 0, FALSE);
@@ -900,7 +1122,6 @@ NTSTATUS
 Ext2JournalForceCommit(PEXT2_VCB Vcb)
 {
     journal_t *journal;
-    LARGE_INTEGER timeout;
 
     if (!Vcb)
         return STATUS_SUCCESS;
@@ -909,26 +1130,16 @@ Ext2JournalForceCommit(PEXT2_VCB Vcb)
     if (!journal)
         return STATUS_SUCCESS;
 
-    /* If no pending handle, nothing to commit.  Read under the checkpoint
-     * mutex so we observe a consistent view of the slot rather than racing
-     * a concurrent swap in __ext4_journal_stop / kjournald. */
-    mutex_lock(&journal->j_checkpoint_mutex);
-    if (!Vcb->PendingJournalHandle) {
-        mutex_unlock(&journal->j_checkpoint_mutex);
-        return STATUS_SUCCESS;
-    }
-    mutex_unlock(&journal->j_checkpoint_mutex);
-
-    /* Cancel batch timer — we're committing now */
+    /* Cancel batch timer — we're committing synchronously now */
     KeCancelTimer(&Vcb->BatchTimer);
     Vcb->BatchTimerArmed = FALSE;
 
-    /* Wake kjournald */
-    KeSetEvent(&Vcb->KjournaldWake, 0, FALSE);
+    /* Commit any pending handle directly, then serialize on j_checkpoint_mutex
+     * so we also wait for any in-flight commit already claimed by kjournald. */
+    Ext2JournalFlushPending(Vcb);
 
-    /* Wait for commit to finish (up to 30s) */
-    timeout.QuadPart = (LONGLONG)-10 * 1000 * 1000 * 30;
-    KeWaitForSingleObject(&Vcb->KjournaldDone, Executive, KernelMode, FALSE, &timeout);
+    mutex_lock(&journal->j_checkpoint_mutex);
+    mutex_unlock(&journal->j_checkpoint_mutex);
 
     return STATUS_SUCCESS;
 }

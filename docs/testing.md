@@ -6,7 +6,11 @@
 
 ## VM testing
 
-VMware Workstation VM at `C:\dev\XfsFsd\vm\Win11-XfsFsd-Test\Win11-XfsFsd-Test.vmx` (encrypted, `PASS_TPM` env var for `-vp`).
+Active test VM (unencrypted): `C:\vmware\Win10-Ext4Fsd-Test\Win10-Ext4Fsd-Test.vmx`
+- Guest credentials: `tester` / `ext4test` (Administrator, auto-logon enabled)
+- OS disk: `C:\TEMP\win10raw2.vmdk`
+
+Legacy VMware Workstation VM at `C:\dev\XfsFsd\vm\Win11-XfsFsd-Test\Win11-XfsFsd-Test.vmx` (encrypted, `PASS_TPM` env var for `-vp`).
 
 ### vmrun access
 

@@ -2755,6 +2755,10 @@ Ext2PurgeVolume (IN PEXT2_VCB Vcb,
         ExAcquireResourceExclusiveLite(&Vcb->MainResource, TRUE);
         VcbResourceAcquired = TRUE;
 
+        /* A deferred journal handle holds pinned buffers, and
+         * CcPurgeCacheSection below would wait on them forever. */
+        Ext2JournalForceCommit(Vcb);
+
         if (IsVcbReadOnly(Vcb)) {
             FlushBeforePurge = FALSE;
         }

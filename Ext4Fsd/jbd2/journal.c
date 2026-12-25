@@ -1187,7 +1187,9 @@ static journal_t *journal_init_common(struct block_device *bdev,
 		goto err_cleanup;
 
 	/*bh = getblk_unmovable(journal->j_dev, start, journal->j_blocksize);*/
-    bh = __getblk(journal->j_dev, start, journal->j_blocksize);
+	/* MDL-backed: a pinned BCB held for the whole mount would hang
+	 * CcPurgeCacheSection on volume lock/dismount. */
+    bh = get_block_bh_mdl(journal->j_dev, start, journal->j_blocksize, 0);
 	if (!bh) {
 		/*pr_err("%s: Cannot get buffer for journal superblock\n",
 			__func__);*/

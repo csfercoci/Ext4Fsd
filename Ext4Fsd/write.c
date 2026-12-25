@@ -1401,7 +1401,7 @@ Ext2WriteComplete (IN PEXT2_IRP_CONTEXT IrpContext)
 NTSTATUS
 Ext2Write (IN PEXT2_IRP_CONTEXT IrpContext)
 {
-    NTSTATUS            Status;
+    NTSTATUS            Status = STATUS_UNSUCCESSFUL;
     PEXT2_FCBVCB        FcbOrVcb;
     PDEVICE_OBJECT      DeviceObject;
     PFILE_OBJECT        FileObject;
@@ -1457,11 +1457,11 @@ Ext2Write (IN PEXT2_IRP_CONTEXT IrpContext)
 
             if (FcbOrVcb->Identifier.Type == EXT2VCB) {
 
+                bCompleteRequest = FALSE;
                 Status = Ext2WriteVolume(IrpContext);
                 if (!NT_SUCCESS(Status)) {
                     DbgBreak();
                 }
-                bCompleteRequest = FALSE;
 
             } else if (FcbOrVcb->Identifier.Type == EXT2FCB) {
 
@@ -1470,12 +1470,12 @@ Ext2Write (IN PEXT2_IRP_CONTEXT IrpContext)
                     __leave;
                 }
 
+                bCompleteRequest = FALSE;
                 Status = Ext2WriteFile(IrpContext);
                 if (!NT_SUCCESS(Status)) {
                     DbgBreak();
                 }
 
-                bCompleteRequest = FALSE;
             } else {
                 Status = STATUS_INVALID_PARAMETER;
             }

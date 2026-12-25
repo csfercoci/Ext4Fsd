@@ -69,13 +69,15 @@ Ext2MapExtent(
     }
     
     if (Alloc) {
-        if (Number && !*Number) {
-            if (max_blocks > *Number) {
-                max_blocks = *Number;
-            }
-        } else {
-            max_blocks = 1;
-        }
+        /*
+         * Map exactly one block per call.  Multi-block allocation here
+         * over-allocates whole extents past EOF (the write path requests
+         * 1MB/256-block chunks), which the cleanup truncate does not trim
+         * for extent-mapped files, leaving "end of extent exceeds allowed
+         * value" / i_blocks drift.  One block at a time is correct and is
+         * what the caller loop already expects.
+         */
+        max_blocks = 1;
     }
 
     if ((rc = ext4_ext_get_blocks(

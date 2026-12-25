@@ -843,6 +843,8 @@ struct buffer_head *__find_get_block(struct block_device *bdev, sector_t block,
                                                  unsigned long size);
 struct buffer_head *get_block_bh(struct block_device *bdev, sector_t block,
                                  unsigned long size, int zero);
+struct buffer_head *get_block_bh_mdl(struct block_device *bdev, sector_t block,
+                                     unsigned long size, int zero);
 struct buffer_head *__getblk(struct block_device *bdev, sector_t block,
                                          unsigned long size);
 void __brelse(struct buffer_head *);
