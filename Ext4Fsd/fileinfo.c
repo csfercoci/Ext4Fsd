@@ -2036,9 +2036,17 @@ Ext2DeleteFile(
                     __leave;
                 }
             } else {
-                if (Mcb->Inode.i_nlink >= 2) {
-                    __leave;
-                }
+                /*
+                 * Directory: emptiness was verified above (Ext2IsDirectoryEmpty)
+                 * and Ext2RemoveEntry already removed our name from the parent and
+                 * dropped the parent's ".." backlink. An empty directory keeps
+                 * nlink==2 (the "." self-reference + the name) which
+                 * ext3_dec_count deliberately refuses to decrement; clear it here
+                 * so the inode flows into the truncate/free/dtime path below.
+                 * The old "nlink >= 2 => __leave" bailed out and leaked the inode:
+                 * e2fsck then reported an unconnected, zero-dtime directory.
+                 */
+                Mcb->Inode.i_nlink = 0;
             }
 
             if (S_ISLNK(Mcb->Inode.i_mode)) {

@@ -481,11 +481,15 @@ Ext2ProcessOrphanList(
 
         if (Mcb->Inode.i_nlink == 0) {
             /* finish unfinished delete */
+            LARGE_INTEGER SysTime;
+            ULONG         dummy;
             Zero.QuadPart = 0;
             (void)Ext2TruncateFile(IrpContext, Vcb, Mcb, &Zero);
-            /* clear NEXT_ORPHAN before final SaveInode so dtime
-               serializes as deletion time, not chain pointer */
-            Mcb->Inode.i_dtime = 0;
+            /* i_dtime held the NEXT_ORPHAN chain pointer while on the list.
+               Stamp the real deletion time now (NOT 0): a freed inode with
+               dtime==0 is flagged by e2fsck as "Deleted inode has zero dtime". */
+            KeQuerySystemTimePrecise(&SysTime);
+            Ext2TimeToSecondsSince1970(&SysTime, &Mcb->Inode.i_dtime, &dummy);
             Ext2SaveInode(IrpContext, Vcb, &Mcb->Inode);
             Ext2FreeInode(IrpContext, Vcb, ino,
                           S_ISDIR(Mcb->Inode.i_mode) ? EXT2_FT_DIR
