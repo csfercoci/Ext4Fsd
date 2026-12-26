@@ -645,9 +645,22 @@ NTSTATUS Ext2AddDotEntries(struct ext2_icb *icb, struct inode *dir,
     unsigned int blocksize = dir->i_sb->s_blocksize;
     int csum_size = 0;
     int rc = 0;
+    PEXT2_VCB Vcb = (PEXT2_VCB)inode->i_sb->s_priv;
+    BOOLEAN OwnsTxn;
 
     if (ext4_has_metadata_csum(dir->i_sb))
         csum_size = sizeof(struct ext4_dir_entry_tail);
+
+    /*
+     * Populate the new directory (block allocation, the "."/".." block and
+     * the inode update) inside a single journal transaction.  Without this,
+     * the block-bitmap bit set here is written directly (mark_buffer_dirty)
+     * while the same block-group bitmap was already journaled by the
+     * enclosing inode-creation transaction; a later checkpoint/replay then
+     * reverts our direct write, leaving a zero-length directory with an
+     * unallocated block #0 and a NULL ".." entry (ext3: indirect+journal).
+     */
+    OwnsTxn = Ext2JournalNestedStart(icb, Vcb, 16);
 
     bh = ext3_append(icb, inode, &block, &rc);
     if (!bh) {
@@ -675,12 +688,15 @@ NTSTATUS Ext2AddDotEntries(struct ext2_icb *icb, struct inode *dir,
         initialize_dirent_tail(t, blocksize);
     }
     ext4_dirent_csum_set(inode, (struct ext4_dir_entry *)bh->b_data);
-    Ext2DirtyMetadata(icb, (PEXT2_VCB)inode->i_sb->s_priv, bh);
+    Ext2DirtyMetadata(icb, Vcb, bh);
     ext3_mark_inode_dirty(icb, inode);
 
 errorout:
     if (bh)
         __brelse (bh);
+
+    if (OwnsTxn)
+        Ext2JournalStop(icb, Vcb);
 
     return Ext2WinntError(rc);
 }
