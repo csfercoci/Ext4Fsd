@@ -1050,10 +1050,26 @@ Ext2WriteFile(IN PEXT2_IRP_CONTEXT IrpContext)
 
                     LONGLONG Extra = (LONGLONG)Length * 16;
 
-                    if (Extra < (1 * 1024 * 1024)) {
-                        Extra = 1 * 1024 * 1024;
+                    /*
+                     * Speculative preallocation to curb fragmentation of a
+                     * growing file.  Scale with the write size and cap at 16MB.
+                     * The old flat 1MB minimum was pathological for many small
+                     * files: a one-shot 8KB file transiently reserved 1MB, so a
+                     * few thousand of them exhausted the volume (false ENOSPC)
+                     * before the close-time trim could reclaim them.  Use a
+                     * modest 64KB floor and never preallocate more than the
+                     * file's current size, so tiny files stay tiny.
+                     */
+                    if (Extra < (64 * 1024)) {
+                        Extra = 64 * 1024;
                     } else if (Extra > (16 * 1024 * 1024)) {
                         Extra = 16 * 1024 * 1024;
+                    }
+
+                    if (Extra > Fcb->Header.FileSize.QuadPart &&
+                        Fcb->Header.FileSize.QuadPart > 0 &&
+                        Extra > (64 * 1024)) {
+                        Extra = Fcb->Header.FileSize.QuadPart;
                     }
 
                     AllocationSize.QuadPart = CEILING_ALIGNED(ULONGLONG,
