@@ -2158,7 +2158,16 @@ Ext2CreateInode(
              );
 
     if (!NT_SUCCESS(Status)) {
+        LARGE_INTEGER RbTime;
+        ULONG         RbDummy;
         DbgBreak();
+        /* Rolling back a just-allocated inode: stamp a deletion time and
+           clear the link count before freeing, so e2fsck does not later
+           flag the freed inode as having a zero dtime. */
+        KeQuerySystemTimePrecise(&RbTime);
+        Inode.i_nlink = 0;
+        Ext2TimeToSecondsSince1970(&RbTime, &Inode.i_dtime, &RbDummy);
+        Ext2SaveInode(IrpContext, Vcb, &Inode);
         Ext2FreeInode(IrpContext, Vcb, iNo, Type);
         goto errorout;
     }

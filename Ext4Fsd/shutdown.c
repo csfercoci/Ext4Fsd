@@ -76,6 +76,18 @@ Ext2ShutDown (IN PEXT2_IRP_CONTEXT IrpContext)
                     Vcb->SuperBlock->s_mnt_count++;
                     Ext2SaveSuper(IrpContext, Vcb);
 
+                    /*
+                     * Commit any deferred (pending) journal transaction before
+                     * flushing. kjournald commits asynchronously, so at shutdown
+                     * a pending handle may still hold metadata that lives only in
+                     * the log/pending state and has not reached its home block
+                     * (e.g. the final inode write of a just-deleted file). Without
+                     * this force-commit that write is lost -> e2fsck reports a
+                     * freed inode with zero dtime on ext3. Dismount already does
+                     * this; shutdown must too.
+                     */
+                    Ext2JournalForceCommit(Vcb);
+
                     /* flush dirty cache for all files */
                     Ext2FlushFiles(IrpContext, Vcb, TRUE);
 
